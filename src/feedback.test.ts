@@ -22,6 +22,7 @@ test("includes summary and inline comments grouped by file", () => {
         file: "src/foo.ts",
         side: "new",
         line: 12,
+        endLine: 12,
         lineContent: "const x = 1;",
         body: "Rename x to count.",
       },
@@ -29,6 +30,7 @@ test("includes summary and inline comments grouped by file", () => {
         file: "src/foo.ts",
         side: "old",
         line: 3,
+        endLine: 3,
         lineContent: "var y = 2;",
         body: "Why was this removed?",
       },
@@ -36,6 +38,7 @@ test("includes summary and inline comments grouped by file", () => {
         file: "src/bar.ts",
         side: "new",
         line: 0,
+        endLine: 0,
         lineContent: "",
         body: "Whole file needs tests.",
       },
@@ -59,10 +62,39 @@ test("works with comments but no summary", () => {
   const msg = formatFeedback(source, {
     summary: "",
     comments: [
-      { file: "a.ts", side: "new", line: 1, lineContent: "code", body: "fix" },
+      { file: "a.ts", side: "new", line: 1, endLine: 1, lineContent: "code", body: "fix" },
     ],
   });
   assert.ok(msg);
   assert.doesNotMatch(msg!, /## Overall notes/);
   assert.match(msg!, /## Inline comments/);
+});
+
+test("renders a multi-line range with a span label and full snippet", () => {
+  const msg = formatFeedback(source, {
+    summary: "",
+    comments: [
+      {
+        file: "src/foo.ts",
+        side: "new",
+        line: 10,
+        endLine: 13,
+        lineContent: "line a\nline b\nline c\nline d",
+        body: "extract this block into a helper",
+      },
+    ],
+  });
+  assert.ok(msg);
+  assert.match(msg!, /\*\*lines 10\u201313:\*\*/);
+  assert.match(msg!, /  line a\n  line b\n  line c\n  line d/);
+});
+
+test("old-side range uses the old lines label", () => {
+  const msg = formatFeedback(source, {
+    summary: "",
+    comments: [
+      { file: "a.ts", side: "old", line: 4, endLine: 7, lineContent: "x\ny", body: "deleted block" },
+    ],
+  });
+  assert.match(msg!, /\*\*old lines 4\u20137:\*\*/);
 });

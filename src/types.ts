@@ -46,7 +46,11 @@ export type CommentSide = "old" | "new";
 export interface LineComment {
   file: string;
   side: CommentSide;
+  /** Start line on `side`. 0 means a file-level comment. */
   line: number;
+  /** End line on `side` (== `line` for a single-line comment). */
+  endLine: number;
+  /** Selected code; multiple lines are joined with "\n". */
   lineContent: string;
   body: string;
 }

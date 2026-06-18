@@ -1,5 +1,14 @@
 import type { LineComment, ReviewResult, ReviewSource } from "./types.ts";
 
+function anchorLabel(c: LineComment): string {
+  if (c.line <= 0) return "file-level";
+  const end = Math.max(c.endLine, c.line);
+  if (end > c.line) {
+    return `${c.side === "old" ? "old lines" : "lines"} ${c.line}\u2013${end}`;
+  }
+  return `${c.side === "old" ? "old line" : "line"} ${c.line}`;
+}
+
 function groupByFile(comments: LineComment[]): Map<string, LineComment[]> {
   const map = new Map<string, LineComment[]>();
   for (const c of comments) {
@@ -45,15 +54,13 @@ export function formatFeedback(source: ReviewSource, result: ReviewResult): stri
       out.push("");
       out.push(`### ${file}`);
       for (const c of fileComments) {
-        const anchor =
-          c.line <= 0
-            ? "file-level"
-            : `${c.side === "old" ? "old line" : "line"} ${c.line}`;
         out.push("");
-        out.push(`- **${anchor}:**`);
+        out.push(`- **${anchorLabel(c)}:**`);
         if (c.lineContent.trim()) {
           out.push("  ```");
-          out.push(`  ${c.lineContent}`);
+          for (const codeLine of c.lineContent.split("\n")) {
+            out.push(`  ${codeLine}`);
+          }
           out.push("  ```");
         }
         for (const bodyLine of c.body.split("\n")) {

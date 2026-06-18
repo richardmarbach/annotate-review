@@ -6,9 +6,9 @@ import {
   type TUI,
   visibleWidth,
 } from "@earendil-works/pi-tui";
+import { type AnchorLine, resolveAnchor } from "./anchor.ts";
 import { countChanges, fileStatusLabel } from "./diff.ts";
 import type {
-  CommentSide,
   DiffFile,
   LineComment,
   ParsedDiff,
@@ -27,7 +27,7 @@ type Row =
   | { type: "note"; text: string }
   | { type: "hunkHeader"; text: string }
   | { type: "line"; key: string; kind: "add" | "del" | "context"; oldNo?: number; newNo?: number; content: string }
-  | { type: "comment"; body: string }
+  | { type: "comment"; text: string; tone: "label" | "body" }
   | { type: "spacer" };
 
 interface NavItem {
@@ -37,8 +37,20 @@ interface NavItem {
 
 interface LineMeta {
   file: string;
-  side: CommentSide;
+  oldLine?: number;
+  newLine?: number;
+  content: string;
+  fileLevel?: boolean;
+}
+
+interface CommentEntry {
+  body: string;
+  startKey: string;
+  endKey: string;
+  file: string;
+  side: "old" | "new";
   line: number;
+  endLine: number;
   content: string;
 }
 
@@ -47,15 +59,19 @@ type Mode = "navigate" | "comment" | "summary";
 export class ReviewComponent implements Component {
   private rows: Row[] = [];
   private nav: NavItem[] = [];
+  private navIndexByKey = new Map<string, number>();
   private lineMeta = new Map<string, LineMeta>();
-  private comments = new Map<string, string[]>();
+  // Keyed by the comment's end nav key (where it renders inline).
+  private comments = new Map<string, CommentEntry[]>();
+  private coveredIndices = new Set<number>();
   private summary = "";
 
   private cursor = 0;
   private scrollTop = 0;
   private mode: Mode = "navigate";
   private inputBuffer = "";
-  private inputTargetKey = "";
+  private pendingAnchor: CommentEntry | null = null;
+  private selectionAnchorKey: string | null = null;
   private statusMsg = "";
 
   private readonly tui: TUI;
@@ -80,27 +96,23 @@ export class ReviewComponent implements Component {
     this.rebuildRows();
   }
 
+  private lineKey(file: string, l: { kind: string; oldLine?: number; newLine?: number }): string {
+    if (l.kind === "del") return `L:${file}|old|${l.oldLine ?? 0}`;
+    return `L:${file}|new|${l.newLine ?? 0}`;
+  }
+
   private buildMeta(): void {
     for (const file of this.parsed.files) {
-      this.lineMeta.set(`F:${file.path}`, {
-        file: file.path,
-        side: "new",
-        line: 0,
-        content: "",
-      });
+      this.lineMeta.set(`F:${file.path}`, { file: file.path, content: "", fileLevel: true });
       for (const hunk of file.hunks) {
         for (const l of hunk.lines) {
-          let side: CommentSide;
-          let lineNo: number;
-          if (l.kind === "del") {
-            side = "old";
-            lineNo = l.oldLine ?? 0;
-          } else {
-            side = "new";
-            lineNo = l.newLine ?? 0;
-          }
-          const key = `L:${file.path}|${side}|${lineNo}`;
-          this.lineMeta.set(key, { file: file.path, side, line: lineNo, content: l.content });
+          const key = this.lineKey(file.path, l);
+          this.lineMeta.set(key, {
+            file: file.path,
+            oldLine: l.oldLine,
+            newLine: l.newLine,
+            content: l.content,
+          });
         }
       }
     }
@@ -114,9 +126,10 @@ export class ReviewComponent implements Component {
     const pushComments = (key: string) => {
       const list = this.comments.get(key);
       if (!list) return;
-      for (const body of list) {
-        for (const bodyLine of body.split("\n")) {
-          rows.push({ type: "comment", body: bodyLine });
+      for (const entry of list) {
+        rows.push({ type: "comment", text: this.rangeLabel(entry), tone: "label" });
+        for (const bodyLine of entry.body.split("\n")) {
+          rows.push({ type: "comment", text: bodyLine, tone: "body" });
         }
       }
     };
@@ -134,16 +147,7 @@ export class ReviewComponent implements Component {
       for (const hunk of file.hunks) {
         rows.push({ type: "hunkHeader", text: hunk.header });
         for (const l of hunk.lines) {
-          let side: CommentSide;
-          let lineNo: number;
-          if (l.kind === "del") {
-            side = "old";
-            lineNo = l.oldLine ?? 0;
-          } else {
-            side = "new";
-            lineNo = l.newLine ?? 0;
-          }
-          const key = `L:${file.path}|${side}|${lineNo}`;
+          const key = this.lineKey(file.path, l);
           nav.push({ rowIndex: rows.length, key });
           rows.push({
             type: "line",
@@ -161,19 +165,91 @@ export class ReviewComponent implements Component {
 
     this.rows = rows;
     this.nav = nav;
+    this.navIndexByKey = new Map(nav.map((n, i) => [n.key, i]));
+    this.recomputeCovered();
 
     if (prevKey) {
-      const idx = nav.findIndex((n) => n.key === prevKey);
-      this.cursor = idx >= 0 ? idx : Math.min(this.cursor, nav.length - 1);
+      const idx = this.navIndexByKey.get(prevKey);
+      this.cursor = idx !== undefined ? idx : Math.min(this.cursor, nav.length - 1);
     }
     if (this.cursor < 0) this.cursor = 0;
     if (this.cursor >= nav.length) this.cursor = Math.max(0, nav.length - 1);
+  }
+
+  private recomputeCovered(): void {
+    this.coveredIndices = new Set();
+    for (const entries of this.comments.values()) {
+      for (const e of entries) {
+        const s = this.navIndexByKey.get(e.startKey);
+        const t = this.navIndexByKey.get(e.endKey);
+        if (s === undefined || t === undefined) continue;
+        for (let i = Math.min(s, t); i <= Math.max(s, t); i++) this.coveredIndices.add(i);
+      }
+    }
+  }
+
+  private rangeLabel(e: CommentEntry): string {
+    if (e.line <= 0) return "file-level note";
+    const word = e.side === "old" ? "old line" : "line";
+    if (e.endLine > e.line) return `${e.side === "old" ? "old lines" : "lines"} ${e.line}–${e.endLine}`;
+    return `${word} ${e.line}`;
   }
 
   private totalComments(): number {
     let n = 0;
     for (const list of this.comments.values()) n += list.length;
     return n;
+  }
+
+  // ---- selection ----
+
+  /** Nav indices currently in the visual selection (anchor..cursor, same file). */
+  private selectionRange(): { lo: number; hi: number } | null {
+    if (this.selectionAnchorKey === null) return null;
+    const a = this.navIndexByKey.get(this.selectionAnchorKey);
+    if (a === undefined) return null;
+    const lo = Math.min(a, this.cursor);
+    const hi = Math.max(a, this.cursor);
+    return { lo, hi };
+  }
+
+  /** Resolve the lines the next comment will anchor to. */
+  private selectionLines(): { keys: string[]; lines: AnchorLine[]; file: string } | null {
+    const cur = this.nav[this.cursor];
+    if (!cur) return null;
+    const curMeta = this.lineMeta.get(cur.key);
+    if (!curMeta) return null;
+
+    const range = this.selectionRange();
+    if (!range || curMeta.fileLevel) {
+      // Single line (or file header handled separately by caller).
+      if (curMeta.fileLevel) return { keys: [cur.key], lines: [], file: curMeta.file };
+      return {
+        keys: [cur.key],
+        lines: [{ oldLine: curMeta.oldLine, newLine: curMeta.newLine, content: curMeta.content }],
+        file: curMeta.file,
+      };
+    }
+
+    const anchorMeta = this.lineMeta.get(this.selectionAnchorKey!);
+    const file = anchorMeta?.file ?? curMeta.file;
+    const keys: string[] = [];
+    const lines: AnchorLine[] = [];
+    for (let i = range.lo; i <= range.hi; i++) {
+      const key = this.nav[i].key;
+      const m = this.lineMeta.get(key);
+      if (!m || m.fileLevel || m.file !== file) continue;
+      keys.push(key);
+      lines.push({ oldLine: m.oldLine, newLine: m.newLine, content: m.content });
+    }
+    if (keys.length === 0) {
+      return {
+        keys: [cur.key],
+        lines: [{ oldLine: curMeta.oldLine, newLine: curMeta.newLine, content: curMeta.content }],
+        file: curMeta.file,
+      };
+    }
+    return { keys, lines, file };
   }
 
   // ---- input handling ----
@@ -195,6 +271,7 @@ export class ReviewComponent implements Component {
     if (matchesKey(data, Key.escape)) {
       this.mode = "navigate";
       this.inputBuffer = "";
+      this.pendingAnchor = null;
       this.tui.requestRender();
       return;
     }
@@ -228,16 +305,20 @@ export class ReviewComponent implements Component {
     if (this.mode === "summary") {
       this.summary = this.inputBuffer;
       this.statusMsg = text ? "summary saved" : "summary cleared";
-    } else if (this.mode === "comment") {
+    } else if (this.mode === "comment" && this.pendingAnchor) {
       if (text) {
-        const list = this.comments.get(this.inputTargetKey) ?? [];
-        list.push(this.inputBuffer);
-        this.comments.set(this.inputTargetKey, list);
-        this.statusMsg = "comment added";
+        const entry = { ...this.pendingAnchor, body: this.inputBuffer };
+        const list = this.comments.get(entry.endKey) ?? [];
+        list.push(entry);
+        this.comments.set(entry.endKey, list);
+        this.statusMsg =
+          entry.endLine > entry.line ? `comment on lines ${entry.line}–${entry.endLine}` : "comment added";
       }
     }
     this.mode = "navigate";
     this.inputBuffer = "";
+    this.pendingAnchor = null;
+    this.selectionAnchorKey = null;
     this.rebuildRows();
   }
 
@@ -260,6 +341,8 @@ export class ReviewComponent implements Component {
       this.jumpFile(1);
     } else if (data === "p") {
       this.jumpFile(-1);
+    } else if (data === "v") {
+      this.toggleSelection();
     } else if (data === "c" || matchesKey(data, Key.enter)) {
       this.startComment();
     } else if (data === "e") {
@@ -273,9 +356,17 @@ export class ReviewComponent implements Component {
     } else if (data === "S" || matchesKey(data, Key.ctrl("s"))) {
       this.submit();
       return;
-    } else if (data === "q" || matchesKey(data, Key.escape)) {
+    } else if (data === "q") {
       this.done(null);
       return;
+    } else if (matchesKey(data, Key.escape)) {
+      if (this.selectionAnchorKey !== null) {
+        this.selectionAnchorKey = null;
+        this.statusMsg = "selection cleared";
+      } else {
+        this.done(null);
+        return;
+      }
     } else {
       return;
     }
@@ -286,11 +377,69 @@ export class ReviewComponent implements Component {
     return this.nav[this.cursor]?.key;
   }
 
+  private toggleSelection(): void {
+    const key = this.currentKey();
+    if (!key) return;
+    const meta = this.lineMeta.get(key);
+    if (!meta || meta.fileLevel) {
+      this.statusMsg = "select starts on a diff line";
+      return;
+    }
+    if (this.selectionAnchorKey === null) {
+      this.selectionAnchorKey = key;
+      this.statusMsg = "selecting — move to extend, c to comment, esc to clear";
+    } else {
+      this.selectionAnchorKey = null;
+      this.statusMsg = "selection cleared";
+    }
+  }
+
   private startComment(): void {
     const key = this.currentKey();
     if (!key) return;
+    const curMeta = this.lineMeta.get(key);
+    if (!curMeta) return;
+
+    let entry: CommentEntry;
+    if (curMeta.fileLevel) {
+      entry = {
+        body: "",
+        startKey: key,
+        endKey: key,
+        file: curMeta.file,
+        side: "new",
+        line: 0,
+        endLine: 0,
+        content: "",
+      };
+    } else {
+      const sel = this.selectionLines();
+      if (!sel) return;
+      const a = resolveAnchor(sel.lines);
+      // End nav key is the largest nav index among selected keys (renders below).
+      let endKey = sel.keys[0];
+      let endIdx = -1;
+      for (const k of sel.keys) {
+        const idx = this.navIndexByKey.get(k) ?? -1;
+        if (idx > endIdx) {
+          endIdx = idx;
+          endKey = k;
+        }
+      }
+      entry = {
+        body: "",
+        startKey: sel.keys[0],
+        endKey,
+        file: sel.file,
+        side: a.side,
+        line: a.line,
+        endLine: a.endLine,
+        content: a.content,
+      };
+    }
+
     this.mode = "comment";
-    this.inputTargetKey = key;
+    this.pendingAnchor = entry;
     this.inputBuffer = "";
     this.statusMsg = "";
   }
@@ -303,11 +452,13 @@ export class ReviewComponent implements Component {
       this.statusMsg = "no comment to edit here";
       return;
     }
+    // Edit the most recent comment anchored at this row; collapse into the buffer.
+    const entry = list[list.length - 1];
     this.mode = "comment";
-    this.inputTargetKey = key;
-    // Editing collapses existing comments into one editable buffer.
-    this.inputBuffer = list.join("\n");
-    this.comments.delete(key);
+    this.pendingAnchor = { ...entry, body: "" };
+    this.inputBuffer = entry.body;
+    list.pop();
+    if (list.length === 0) this.comments.delete(key);
     this.rebuildRows();
   }
 
@@ -332,7 +483,6 @@ export class ReviewComponent implements Component {
       if (n.key.startsWith("F:")) fileIdx.push(i);
     });
     if (fileIdx.length === 0) return;
-    // Find current file boundary relative to cursor.
     let pos = 0;
     for (let i = 0; i < fileIdx.length; i++) {
       if (fileIdx[i] <= this.cursor) pos = i;
@@ -343,16 +493,15 @@ export class ReviewComponent implements Component {
 
   private submit(): void {
     const comments: LineComment[] = [];
-    for (const [key, bodies] of this.comments) {
-      const meta = this.lineMeta.get(key);
-      if (!meta) continue;
-      for (const body of bodies) {
+    for (const entries of this.comments.values()) {
+      for (const e of entries) {
         comments.push({
-          file: meta.file,
-          side: meta.side,
-          line: meta.line,
-          lineContent: meta.content,
-          body,
+          file: e.file,
+          side: e.side,
+          line: e.line,
+          endLine: e.endLine,
+          lineContent: e.content,
+          body: e.body,
         });
       }
     }
@@ -363,7 +512,6 @@ export class ReviewComponent implements Component {
 
   private viewportHeight(): number {
     const termRows = this.tui.terminal.rows || 30;
-    // top section (4) + separators (2) + footer (3)
     const reserved = 9;
     return Math.max(3, termRows - reserved);
   }
@@ -376,9 +524,15 @@ export class ReviewComponent implements Component {
 
   private gutterWidth = 4;
 
-  private renderRow(row: Row, width: number, isCursor: boolean, hasComments: boolean): string {
+  private renderRow(
+    row: Row,
+    width: number,
+    isCursor: boolean,
+    isSelected: boolean,
+    hasComments: boolean,
+  ): string {
     const t = this.theme;
-    const marker = isCursor ? t.fg("accent", "▌") : " ";
+    const marker = isCursor ? t.fg("accent", "▌") : isSelected ? t.fg("accent", "┃") : " ";
     const commentDot = hasComments ? t.fg("warning", "●") : " ";
 
     let body: string;
@@ -397,7 +551,10 @@ export class ReviewComponent implements Component {
         body = t.fg("accent", row.text);
         break;
       case "comment":
-        body = t.fg("dim", "   ┊ ") + t.fg("warning", row.body);
+        body =
+          row.tone === "label"
+            ? t.fg("dim", "   ┊ ") + t.fg("warning", t.bold(row.text))
+            : t.fg("dim", "   ┊   ") + t.fg("warning", row.text);
         break;
       case "spacer":
         body = "";
@@ -424,7 +581,7 @@ export class ReviewComponent implements Component {
 
     let line = `${marker}${commentDot} ${body}`;
     line = truncateToWidth(line, width);
-    if (isCursor) {
+    if (isCursor || isSelected) {
       line = this.theme.bg("selectedBg", this.padTo(line, width));
     }
     return line;
@@ -451,7 +608,8 @@ export class ReviewComponent implements Component {
     // Top section
     out.push(t.bold(t.fg("accent", truncateToWidth(this.source.title, width))));
     const fileCount = this.parsed.files.length;
-    const meta = `${fileCount} file${fileCount === 1 ? "" : "s"} • ${this.totalComments()} comment${this.totalComments() === 1 ? "" : "s"}`;
+    const cc = this.totalComments();
+    const meta = `${fileCount} file${fileCount === 1 ? "" : "s"} • ${cc} comment${cc === 1 ? "" : "s"}`;
     out.push(t.fg("muted", truncateToWidth(meta + (this.summary.trim() ? " • summary set" : ""), width)));
     if (this.source.url) {
       out.push(t.fg("dim", truncateToWidth(this.source.url, width)));
@@ -462,16 +620,29 @@ export class ReviewComponent implements Component {
 
     // Body
     const cursorRow = this.nav[this.cursor]?.rowIndex ?? -1;
+    const selection = this.selectionRange();
+    const selectedRowSet = new Set<number>();
+    if (selection) {
+      const anchorFile = this.lineMeta.get(this.selectionAnchorKey!)?.file;
+      for (let i = selection.lo; i <= selection.hi; i++) {
+        const m = this.lineMeta.get(this.nav[i].key);
+        if (m && !m.fileLevel && m.file === anchorFile) {
+          selectedRowSet.add(this.nav[i].rowIndex);
+        }
+      }
+    }
+
     const end = Math.min(this.rows.length, this.scrollTop + viewH);
     let rendered = 0;
     for (let i = this.scrollTop; i < end; i++) {
       const row = this.rows[i];
       const isCursor = i === cursorRow;
+      const isSelected = !isCursor && selectedRowSet.has(i);
       let hasComments = false;
       if (row.type === "fileHeader" || row.type === "line") {
-        hasComments = (this.comments.get(row.key)?.length ?? 0) > 0;
+        hasComments = (this.comments.get(row.key)?.length ?? 0) > 0 || this.coveredIndices.has(this.navIndexByKey.get(row.key) ?? -1);
       }
-      out.push(this.renderRow(row, width, isCursor, hasComments));
+      out.push(this.renderRow(row, width, isCursor, isSelected, hasComments));
       rendered++;
     }
     for (; rendered < viewH; rendered++) out.push("");
@@ -479,12 +650,18 @@ export class ReviewComponent implements Component {
     // Footer
     out.push(t.fg("border", "─".repeat(width)));
     if (this.mode === "comment" || this.mode === "summary") {
-      const label = this.mode === "summary" ? "overall summary" : "comment";
+      const label =
+        this.mode === "summary"
+          ? "overall summary"
+          : this.pendingAnchor
+            ? `comment (${this.rangeLabel(this.pendingAnchor)})`
+            : "comment";
       out.push(t.fg("accent", `${label} (enter to save, esc to cancel):`));
       out.push(truncateToWidth("> " + this.inputBuffer + t.fg("accent", "▏"), width));
     } else {
-      const help =
-        "↑↓/jk move • n/p file • c comment • e edit • x delete • m summary • ^S submit • q cancel";
+      const help = this.selectionAnchorKey
+        ? "selecting • move to extend • c comment • esc clear • ^S submit"
+        : "↑↓/jk move • v select • n/p file • c comment • e edit • x delete • m summary • ^S submit • q quit";
       out.push(t.fg("dim", truncateToWidth(help, width)));
       out.push(t.fg("muted", truncateToWidth(this.statusMsg, width)));
     }

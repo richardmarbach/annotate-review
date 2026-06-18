@@ -53,6 +53,7 @@ test("serves the page and review payload, and resolves on submit", async () => {
         summary: "looks good",
         comments: [
           { file: "src/foo.ts", side: "new", line: 2, lineContent: "new", body: "rename" },
+          { file: "src/foo.ts", side: "new", line: 1, endLine: 2, lineContent: "keep\nnew", body: "range note" },
           { file: "src/foo.ts", side: "new", line: 2, lineContent: "new", body: "   " }, // dropped
           { file: "x", body: 123 }, // dropped (bad body)
         ],
@@ -63,8 +64,13 @@ test("serves the page and review payload, and resolves on submit", async () => {
     const result = await server.result;
     assert.ok(result);
     assert.equal(result!.summary, "looks good");
-    assert.equal(result!.comments.length, 1);
+    assert.equal(result!.comments.length, 2);
     assert.equal(result!.comments[0].body, "rename");
+    assert.equal(result!.comments[0].endLine, 2); // defaults to line
+    const range = result!.comments[1];
+    assert.equal(range.line, 1);
+    assert.equal(range.endLine, 2);
+    assert.equal(range.lineContent, "keep\nnew");
   } finally {
     server.close();
   }

@@ -38,10 +38,13 @@ function sanitizeComments(input: unknown): LineComment[] {
     if (typeof c.file !== "string" || typeof c.body !== "string") continue;
     const body = c.body.trim();
     if (!body) continue;
+    const line = Number.isFinite(c.line) ? Number(c.line) : 0;
+    const endLine = Number.isFinite(c.endLine) ? Math.max(Number(c.endLine), line) : line;
     out.push({
       file: c.file,
       side: c.side === "old" ? "old" : "new",
-      line: Number.isFinite(c.line) ? Number(c.line) : 0,
+      line,
+      endLine,
       lineContent: typeof c.lineContent === "string" ? c.lineContent : "",
       body,
     });

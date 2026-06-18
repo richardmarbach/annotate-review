@@ -92,6 +92,40 @@ test("add an inline comment on a line and submit", () => {
   assert.equal(result!.comments[0].file, "src/foo.ts");
 });
 
+test("visual selection comments on a multi-line range", () => {
+  const { comp, getResult } = makeComponent();
+  comp.render(80);
+  comp.handleInput("j");        // nav1: context "const a = 1;" (new line 1)
+  comp.handleInput("v");        // start selection
+  comp.handleInput("j");        // extend to del "const b = 2;"
+  comp.handleInput("j");        // extend to add "const b = 3;" (new line 2)
+  comp.handleInput("c");        // comment on the range
+  type(comp, "refactor this block");
+  comp.handleInput("\r");
+  comp.handleInput("\x13");     // submit
+
+  const result = getResult();
+  assert.ok(result);
+  assert.equal(result!.comments.length, 1);
+  const c = result!.comments[0];
+  assert.equal(c.side, "new");
+  assert.equal(c.line, 1);
+  assert.equal(c.endLine, 2);
+  assert.equal(c.body, "refactor this block");
+  assert.equal(c.lineContent, "const a = 1;\nconst b = 2;\nconst b = 3;");
+});
+
+test("escape clears an active selection before cancelling the review", () => {
+  const { comp, getResult } = makeComponent();
+  comp.render(80);
+  comp.handleInput("j");
+  comp.handleInput("v");        // selecting
+  comp.handleInput("\x1b");     // first escape clears selection, does not cancel
+  assert.equal(getResult(), undefined);
+  comp.handleInput("\x1b");     // second escape cancels
+  assert.equal(getResult(), null);
+});
+
 test("escape cancels with a null result", () => {
   const { comp, getResult } = makeComponent();
   comp.render(80);
