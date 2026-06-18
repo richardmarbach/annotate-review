@@ -230,18 +230,49 @@ async function submit(){
     out.push({ file:m.file, side:m.side, line:m.line, lineContent:m.content, body });
   }
   await api("/api/submit", { method:"POST", body: JSON.stringify({ summary: window.__summary||"", comments: out }) });
-  showDone("Review submitted", out.length + " inline comment" + (out.length===1?"":"s") + " sent to the agent.");
+  finish("Review submitted", out.length + " inline comment" + (out.length===1?"":"s") + " sent to the agent.");
 }
 async function cancel(){
   await api("/api/cancel", { method:"POST", body:"{}" });
-  showDone("Review cancelled", "No feedback was sent.");
+  finish("Review cancelled", "No feedback was sent.");
+}
+function finish(h, p){
+  window.__done = true;
+  showDone(h, p);
+  closeTab();
+}
+function closeTab(){
+  // Best-effort: close the tab. Works when the browser opened a fresh tab
+  // (a top-level context with a single history entry is script-closable).
+  setTimeout(() => { try { window.close(); } catch (e) {} }, 120);
+}
+function closedElsewhere(){
+  if (window.__done) return;
+  window.__done = true;
+  showDone("Review closed", "This review was completed in the terminal.");
+  closeTab();
+}
+// Watch the server: if the review finishes elsewhere (terminal cancel) or the
+// server goes away, close this tab too.
+function startWatch(){
+  setInterval(async () => {
+    if (window.__done) return;
+    try {
+      const r = await api("/api/status");
+      if (!r.ok) return;
+      const d = await r.json();
+      if (!d.open) closedElsewhere();
+    } catch (e) {
+      closedElsewhere();
+    }
+  }, 1000);
 }
 function showDone(h, p){
   document.getElementById("app").innerHTML =
     '<div class="done"><h2>'+esc(h)+'</h2><p class="mut">'+esc(p)+'</p>'
     + '<p class="mut">You can close this tab.</p></div>';
 }
-load().catch(e => { document.getElementById("app").innerHTML = '<div class="empty">Failed to load: '+esc(e.message)+'</div>'; });
+load().then(startWatch).catch(e => { document.getElementById("app").innerHTML = '<div class="empty">Failed to load: '+esc(e.message)+'</div>'; });
 </script>
 </body>
 </html>`;

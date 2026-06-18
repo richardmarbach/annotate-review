@@ -44,7 +44,9 @@ terminal UI (the default).
      file sidebar, line numbers, click-to-comment, file notes, and an overall
      summary. The terminal shows a waiting indicator (press `esc` to cancel)
      until you submit in the browser. No external services, no bundled web
-     assets — the page is served straight from the extension.
+     assets — the page is served straight from the extension. The browser tab
+     closes automatically when the review is submitted or cancelled (from the
+     browser or the terminal).
 3. **Sends structured feedback to the agent** as a markdown message describing
    every inline comment (with file + line anchors and the relevant code) and your
    overall notes, so the agent can act on the review.

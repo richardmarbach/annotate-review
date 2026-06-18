@@ -100,6 +100,10 @@ export function startReviewServer(
         res.end(payload);
         return;
       }
+      if (path === "/api/status" && req.method === "GET") {
+        json(200, { open: !settled });
+        return;
+      }
       if (path === "/api/submit" && req.method === "POST") {
         try {
           const parsedBody = JSON.parse((await readBody(req)) || "{}") as Record<string, unknown>;

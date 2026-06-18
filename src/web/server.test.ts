@@ -70,6 +70,26 @@ test("serves the page and review payload, and resolves on submit", async () => {
   }
 });
 
+test("status reports open then closed", async () => {
+  const server = await startReviewServer(source, parsed);
+  const token = tokenFromUrl(server.url);
+  const origin = `http://127.0.0.1:${server.port}`;
+  try {
+    const before = await (await fetch(`${origin}/api/status`, { headers: { "x-review-token": token } })).json();
+    assert.deepEqual(before, { open: true });
+    await fetch(`${origin}/api/cancel`, {
+      method: "POST",
+      headers: { "x-review-token": token, "content-type": "application/json" },
+      body: "{}",
+    });
+    await server.result;
+    const after = await (await fetch(`${origin}/api/status`, { headers: { "x-review-token": token } })).json();
+    assert.deepEqual(after, { open: false });
+  } finally {
+    server.close();
+  }
+});
+
 test("rejects api requests without the token", async () => {
   const server = await startReviewServer(source, parsed);
   const origin = `http://127.0.0.1:${server.port}`;
