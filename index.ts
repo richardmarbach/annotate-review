@@ -14,23 +14,34 @@ import {
   parseTarget,
 } from "./src/sources.ts";
 import type { ParsedDiff, ReviewResult, ReviewSource } from "./src/types.ts";
+import { formatHtmlFeedback } from "./src/html/feedback.ts";
+import {
+  gatherHtmlFromFile,
+  gatherHtmlFromUrl,
+  parseHtmlTarget,
+} from "./src/html/source.ts";
+import { startHtmlReviewServer } from "./src/html/server.ts";
+import type { HtmlReviewResult, HtmlSource } from "./src/html/types.ts";
 import { openBrowser } from "./src/web/browser.ts";
 import { startReviewServer } from "./src/web/server.ts";
 
 interface ParsedArgs {
   web: boolean;
+  renderHtml: boolean;
   rest: string;
 }
 
 export function parseArgs(raw: string): ParsedArgs {
   let web = false;
+  let renderHtml = false;
   const kept: string[] = [];
   for (const token of raw.split(/\s+/).filter(Boolean)) {
     if (token === "--web" || token === "-w") web = true;
     else if (token === "--tui") web = false;
+    else if (token === "--render-html") renderHtml = true;
     else kept.push(token);
   }
-  return { web, rest: kept.join(" ") };
+  return { web, renderHtml, rest: kept.join(" ") };
 }
 
 export default function (pi: ExtensionAPI) {
@@ -85,11 +96,105 @@ export default function (pi: ExtensionAPI) {
     }
   }
 
+  async function runHtmlReview(
+    ctx: ExtensionCommandContext,
+    source: HtmlSource,
+  ): Promise<HtmlReviewResult | null> {
+    const server = await startHtmlReviewServer(source, ctx.signal);
+    try {
+      const opened = await openBrowser(server.url, exec);
+      ctx.ui.notify(
+        opened
+          ? "HTML artifact opened in your browser."
+          : `Could not open a browser. Open this URL to annotate:\n${server.url}`,
+        "info",
+      );
+      ctx.ui.setStatus("annotate-review", "Annotating in browser…");
+
+      if (ctx.mode === "tui") {
+        return await ctx.ui.custom((tui, theme, _kb, done) => {
+          const loader = new BorderedLoader(
+            tui,
+            theme,
+            `Artifact open in browser — submit there, or press esc to cancel\n${server.url}`,
+          );
+          loader.onAbort = () => done(null);
+          void server.result.then((r) => done(r));
+          return loader;
+        });
+      }
+      return await server.result;
+    } finally {
+      ctx.ui.setStatus("annotate-review", undefined);
+      server.close();
+    }
+  }
+
+  async function runHtmlAnnotation(
+    ctx: ExtensionCommandContext,
+    rest: string,
+  ): Promise<void> {
+    const target = parseHtmlTarget(rest);
+    if ("error" in target) {
+      ctx.ui.notify(target.error, "error");
+      return;
+    }
+    if (!ctx.hasUI) {
+      ctx.ui.notify(
+        "--render-html requires a UI surface to open the browser annotator.",
+        "error",
+      );
+      return;
+    }
+
+    let source: HtmlSource;
+    try {
+      ctx.ui.setStatus("annotate-review", "Loading artifact…");
+      source =
+        target.kind === "file"
+          ? await gatherHtmlFromFile(target, ctx.cwd)
+          : await gatherHtmlFromUrl(target, ctx.signal);
+    } catch (err) {
+      ctx.ui.setStatus("annotate-review", undefined);
+      ctx.ui.notify(
+        `Failed to load artifact: ${err instanceof Error ? err.message : String(err)}`,
+        "error",
+      );
+      return;
+    }
+    ctx.ui.setStatus("annotate-review", undefined);
+
+    const result = await runHtmlReview(ctx, source);
+    if (!result) {
+      ctx.ui.notify("Annotation cancelled — no feedback sent.", "info");
+      return;
+    }
+
+    const message = formatHtmlFeedback(source, result);
+    if (!message) {
+      ctx.ui.notify("No annotations were added — nothing sent.", "info");
+      return;
+    }
+
+    pi.sendUserMessage(message);
+    const n = result.comments.length;
+    ctx.ui.notify(
+      `Sent HTML annotations (${n} element comment${n === 1 ? "" : "s"}) to the agent.`,
+      "info",
+    );
+  }
+
   pi.registerCommand("annotate-review", {
     description:
-      "Review uncommitted changes, or a GitHub PR / GitLab MR URL, by annotating the diff and sending feedback to the agent (add --web for the browser UI)",
+      "Review uncommitted changes, or a GitHub PR / GitLab MR URL, by annotating the diff and sending feedback to the agent (--web for the browser UI; --render-html <file|url> to annotate a rendered HTML artifact)",
     handler: async (args, ctx) => {
-      const { web, rest } = parseArgs(args ?? "");
+      const { web, renderHtml, rest } = parseArgs(args ?? "");
+
+      if (renderHtml) {
+        await runHtmlAnnotation(ctx, rest);
+        return;
+      }
+
       const target = parseTarget(rest);
       if ("error" in target) {
         ctx.ui.notify(target.error, "error");

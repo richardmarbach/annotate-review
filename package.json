@@ -2,7 +2,7 @@
   "name": "annotate-review",
   "version": "0.1.0",
   "type": "module",
-  "description": "Terminal-native code review for pi: review uncommitted changes, GitHub PRs, and GitLab MRs by annotating diffs and sending feedback to the agent.",
+  "description": "Terminal-native code review for pi: review uncommitted changes, GitHub PRs, and GitLab MRs by annotating diffs, plus browser annotation of HTML artifacts, sending feedback to the agent.",
   "license": "MIT",
   "keywords": [
     "pi-package",
@@ -10,7 +10,8 @@
     "diff",
     "annotate",
     "github",
-    "gitlab"
+    "gitlab",
+    "html"
   ],
   "pi": {
     "extensions": [

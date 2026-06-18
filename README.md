@@ -1,12 +1,13 @@
 # annotate-review
 
 A small, self-contained [pi](https://github.com/earendil-works/pi) extension for
-**code review**. Pull up a diff, annotate specific lines, and send your feedback
-straight to the agent. Review in the terminal (default) or in a browser
-(`--web`).
+**code review** and **HTML artifact annotation**. Pull up a diff, annotate
+specific lines, and send your feedback straight to the agent. Review in the
+terminal (default) or in a browser (`--web`). Or render a local HTML file or URL
+and annotate the rendered elements directly.
 
 Inspired by [plannotator](https://github.com/backnotprop/plannotator)'s code
-review flow, reduced to just the review command.
+review and HTML annotation flows.
 
 ## Commands
 
@@ -17,6 +18,9 @@ review flow, reduced to just the review command.
 
 /annotate-review --web             # Review in the browser instead of the TUI
 /annotate-review --web <pr-url>    # ...works with PR/MR URLs too
+
+/annotate-review --render-html report.html          # Render & annotate a local HTML artifact
+/annotate-review --render-html https://example.com  # Fetch & annotate any web page
 ```
 
 Examples:
@@ -25,10 +29,35 @@ Examples:
 /annotate-review
 /annotate-review https://github.com/owner/repo/pull/42
 /annotate-review --web https://gitlab.com/group/project/-/merge_requests/7
+/annotate-review --render-html docs/preview.html
 ```
 
 Flags: `--web` / `-w` open the browser review surface; `--tui` forces the
-terminal UI (the default).
+terminal UI (the default); `--render-html <file|url>` switches to HTML artifact
+annotation (always in the browser).
+
+## Annotate HTML artifacts
+
+`/annotate-review --render-html <file-or-url>` renders an HTML artifact in your
+browser and lets you annotate the **rendered output** element by element:
+
+- Pass a local `.html` file (must live inside the current working directory) or
+  an `http(s)` URL. The page is fetched once and served locally.
+- The artifact renders in a same-origin, **script-disabled sandbox** (the
+  `script-src 'none'` CSP plus a `sandbox` iframe), so the artifact's own
+  JavaScript never runs and can't reach the local server.
+- **Hover** any element to highlight it, **click** to attach a comment. Each
+  comment is anchored by a stable CSS selector plus the text the element held.
+- A sidebar lists every comment (click to scroll back to the element) and holds
+  an overall-notes field. Like the diff review, the server is bound to
+  `127.0.0.1` on a random port behind a one-time token, and the tab closes when
+  you submit or cancel.
+- On submit, the agent receives a markdown message with the overall notes and
+  one entry per element comment (`<tag>`, selector, captured text, and your
+  comment), so it can locate and act on each annotation.
+
+This surface is browser-only — there is no terminal equivalent for rendered
+HTML.
 
 ## What it does
 
