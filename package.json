@@ -1,0 +1,39 @@
+{
+  "name": "annotate-review",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Terminal-native code review for pi: review uncommitted changes, GitHub PRs, and GitLab MRs by annotating diffs and sending feedback to the agent.",
+  "license": "MIT",
+  "keywords": [
+    "pi-package",
+    "code-review",
+    "diff",
+    "annotate",
+    "github",
+    "gitlab"
+  ],
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ]
+  },
+  "files": [
+    "index.ts",
+    "src/",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --test",
+    "typecheck": "tsc --noEmit"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": ">=0.74.0",
+    "@earendil-works/pi-tui": ">=0.74.0"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "^0.79.6",
+    "@earendil-works/pi-tui": "^0.79.6",
+    "@types/node": "^25.9.3",
+    "typescript": "^5.7.2"
+  }
+}
