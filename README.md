@@ -1,9 +1,9 @@
 # annotate-review
 
 A small, self-contained [pi](https://github.com/earendil-works/pi) extension for
-**code review inside the terminal**. Pull up a diff, annotate specific lines, and
-send your feedback straight to the agent — no browser, no local server, no
-bundled web assets.
+**code review**. Pull up a diff, annotate specific lines, and send your feedback
+straight to the agent. Review in the terminal (default) or in a browser
+(`--web`).
 
 Inspired by [plannotator](https://github.com/backnotprop/plannotator)'s code
 review flow, reduced to just the review command.
@@ -11,9 +11,12 @@ review flow, reduced to just the review command.
 ## Commands
 
 ```
-/annotate-review                    # Review uncommitted changes
+/annotate-review                    # Review uncommitted changes (terminal UI)
 /annotate-review <github-pr-url>    # Review a GitHub pull request
 /annotate-review <gitlab-mr-url>    # Review a GitLab merge request
+
+/annotate-review --web             # Review in the browser instead of the TUI
+/annotate-review --web <pr-url>    # ...works with PR/MR URLs too
 ```
 
 Examples:
@@ -21,8 +24,11 @@ Examples:
 ```
 /annotate-review
 /annotate-review https://github.com/owner/repo/pull/42
-/annotate-review https://gitlab.com/group/project/-/merge_requests/7
+/annotate-review --web https://gitlab.com/group/project/-/merge_requests/7
 ```
+
+Flags: `--web` / `-w` open the browser review surface; `--tui` forces the
+terminal UI (the default).
 
 ## What it does
 
@@ -30,8 +36,15 @@ Examples:
    - *uncommitted* — working-tree changes vs `HEAD` plus untracked files (`git`).
    - *GitHub PR* — via the `gh` CLI (`gh pr diff` / `gh pr view`).
    - *GitLab MR* — via the GitLab REST API.
-2. **Opens an interactive diff annotator** in the TUI. Navigate the diff, attach
-   comments to individual lines or whole files, and write an overall summary.
+2. **Opens an interactive diff annotator**:
+   - *terminal* (default) — navigate the diff in the TUI, attach comments to
+     lines or whole files, and write an overall summary.
+   - *browser* (`--web`) — a local-only review surface (bound to `127.0.0.1` on
+     a random port, guarded by a one-time token) opens in your browser with a
+     file sidebar, line numbers, click-to-comment, file notes, and an overall
+     summary. The terminal shows a waiting indicator (press `esc` to cancel)
+     until you submit in the browser. No external services, no bundled web
+     assets — the page is served straight from the extension.
 3. **Sends structured feedback to the agent** as a markdown message describing
    every inline comment (with file + line anchors and the relevant code) and your
    overall notes, so the agent can act on the review.
@@ -96,6 +109,9 @@ properties, etc.).
 | `src/diff.ts` | Unified-diff parser + GitLab-changes-to-unified-diff converter |
 | `src/review-ui.ts` | Interactive TUI diff annotator |
 | `src/feedback.ts` | Formats annotations into a markdown message for the agent |
+| `src/web/server.ts` | Local HTTP server (token-guarded) that serves the review and collects feedback |
+| `src/web/page.ts` | The single-page browser review UI (vanilla HTML/CSS/JS) |
+| `src/web/browser.ts` | Cross-platform "open URL in browser" helper |
 | `src/types.ts` | Shared types |
 
 ## License

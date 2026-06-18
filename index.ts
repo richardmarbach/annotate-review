@@ -1,4 +1,8 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import {
+  BorderedLoader,
+  type ExtensionAPI,
+  type ExtensionCommandContext,
+} from "@earendil-works/pi-coding-agent";
 import { parseUnifiedDiff } from "./src/diff.ts";
 import { formatFeedback } from "./src/feedback.ts";
 import { ReviewComponent } from "./src/review-ui.ts";
@@ -10,6 +14,24 @@ import {
   parseTarget,
 } from "./src/sources.ts";
 import type { ParsedDiff, ReviewResult, ReviewSource } from "./src/types.ts";
+import { openBrowser } from "./src/web/browser.ts";
+import { startReviewServer } from "./src/web/server.ts";
+
+interface ParsedArgs {
+  web: boolean;
+  rest: string;
+}
+
+export function parseArgs(raw: string): ParsedArgs {
+  let web = false;
+  const kept: string[] = [];
+  for (const token of raw.split(/\s+/).filter(Boolean)) {
+    if (token === "--web" || token === "-w") web = true;
+    else if (token === "--tui") web = false;
+    else kept.push(token);
+  }
+  return { web, rest: kept.join(" ") };
+}
 
 export default function (pi: ExtensionAPI) {
   const exec: Exec = async (command, args, options) => {
@@ -17,21 +39,72 @@ export default function (pi: ExtensionAPI) {
     return { stdout: r.stdout ?? "", stderr: r.stderr ?? "", code: r.code ?? 0 };
   };
 
+  async function runTuiReview(
+    ctx: ExtensionCommandContext,
+    source: ReviewSource,
+    parsed: ParsedDiff,
+  ): Promise<ReviewResult | null> {
+    return ctx.ui.custom<ReviewResult | null>(
+      (tui, theme, _keybindings, done) =>
+        new ReviewComponent(tui, theme, source, parsed, done),
+    );
+  }
+
+  async function runWebReview(
+    ctx: ExtensionCommandContext,
+    source: ReviewSource,
+    parsed: ParsedDiff,
+  ): Promise<ReviewResult | null> {
+    const server = await startReviewServer(source, parsed, ctx.signal);
+    try {
+      const opened = await openBrowser(server.url, exec);
+      ctx.ui.notify(
+        opened
+          ? "Review opened in your browser."
+          : `Could not open a browser. Open this URL to review:\n${server.url}`,
+        "info",
+      );
+      ctx.ui.setStatus("annotate-review", "Review open in browser…");
+
+      if (ctx.mode === "tui") {
+        return await ctx.ui.custom<ReviewResult | null>((tui, theme, _kb, done) => {
+          const loader = new BorderedLoader(
+            tui,
+            theme,
+            `Review open in browser — submit there, or press esc to cancel\n${server.url}`,
+          );
+          loader.onAbort = () => done(null);
+          void server.result.then((r) => done(r));
+          return loader;
+        });
+      }
+      return await server.result;
+    } finally {
+      ctx.ui.setStatus("annotate-review", undefined);
+      server.close();
+    }
+  }
+
   pi.registerCommand("annotate-review", {
     description:
-      "Review uncommitted changes, or a GitHub PR / GitLab MR URL, by annotating the diff and sending feedback to the agent",
+      "Review uncommitted changes, or a GitHub PR / GitLab MR URL, by annotating the diff and sending feedback to the agent (add --web for the browser UI)",
     handler: async (args, ctx) => {
-      const target = parseTarget(args ?? "");
+      const { web, rest } = parseArgs(args ?? "");
+      const target = parseTarget(rest);
       if ("error" in target) {
         ctx.ui.notify(target.error, "error");
         return;
       }
 
-      if (ctx.mode !== "tui") {
+      if (!web && ctx.mode !== "tui") {
         ctx.ui.notify(
-          "Interactive review requires the TUI (this session has no terminal UI).",
+          "Interactive review requires the TUI. Use --web to review in a browser instead.",
           "error",
         );
+        return;
+      }
+      if (web && !ctx.hasUI) {
+        ctx.ui.notify("Web review is unavailable in this mode.", "error");
         return;
       }
 
@@ -63,10 +136,9 @@ export default function (pi: ExtensionAPI) {
         return;
       }
 
-      const result = await ctx.ui.custom<ReviewResult | null>(
-        (tui, theme, _keybindings, done) =>
-          new ReviewComponent(tui, theme, source, parsed, done),
-      );
+      const result = web
+        ? await runWebReview(ctx, source, parsed)
+        : await runTuiReview(ctx, source, parsed);
 
       if (!result) {
         ctx.ui.notify("Review cancelled — no feedback sent.", "info");
