@@ -136,6 +136,29 @@ test("renders a suggested change block", () => {
   assert.match(msg!, /```suggestion\n  const x = 1;\n  ```/);
 });
 
+test("renders attached image references for a comment", () => {
+  const msg = formatFeedback(source, {
+    summary: "",
+    comments: [
+      {
+        file: "a.ts",
+        side: "new",
+        line: 5,
+        endLine: 5,
+        lineContent: "const x=1",
+        body: "see screenshot",
+        images: [
+          { path: "/tmp/up/abc.png", name: "screen.png" },
+          { path: "/tmp/up/def.png", name: "" },
+        ],
+      },
+    ],
+  });
+  assert.match(msg!, /Attached images:/);
+  assert.match(msg!, /- !\[screen\.png\]\(\/tmp\/up\/abc\.png\)/);
+  assert.match(msg!, /- !\[\/tmp\/up\/def\.png\]\(\/tmp\/up\/def\.png\)/);
+});
+
 test("an approval with no comments still produces a message", () => {
   const msg = formatFeedback(source, { summary: "", comments: [], approved: true });
   assert.ok(msg);
@@ -160,4 +183,31 @@ test("an approval can still carry optional notes and comments", () => {
 
 test("a non-approval with empty everything is still null", () => {
   assert.equal(formatFeedback(source, { summary: "", comments: [], approved: false }), null);
+});
+
+test("notes which files were marked reviewed", () => {
+  const msg = formatFeedback(source, {
+    summary: "looks good",
+    comments: [],
+    viewed: ["src/foo.ts", "src/bar.ts"],
+  });
+  assert.match(msg!, /## Files marked reviewed/);
+  assert.match(msg!, /- src\/foo\.ts/);
+  assert.match(msg!, /- src\/bar\.ts/);
+});
+
+test("reviewed-files note also appears on a bare approval", () => {
+  const msg = formatFeedback(source, {
+    summary: "",
+    comments: [],
+    approved: true,
+    viewed: ["src/foo.ts"],
+  });
+  assert.match(msg!, /# Code review approved/);
+  assert.match(msg!, /## Files marked reviewed\n- src\/foo\.ts/);
+});
+
+test("no reviewed-files section when none were marked", () => {
+  const msg = formatFeedback(source, { summary: "ok", comments: [] });
+  assert.doesNotMatch(msg!, /Files marked reviewed/);
 });

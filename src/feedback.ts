@@ -41,6 +41,11 @@ export function formatFeedback(source: ReviewSource, result: ReviewResult): stri
   const approved = result.approved === true;
   if (!summary && comments.length === 0 && !approved) return null;
 
+  const viewedNote =
+    result.viewed && result.viewed.length > 0
+      ? ["## Files marked reviewed", ...result.viewed.map((f) => `- ${f}`), ""]
+      : [];
+
   const out: string[] = [];
   if (approved) {
     out.push(`# Code review approved: ${source.title}`);
@@ -53,7 +58,10 @@ export function formatFeedback(source: ReviewSource, result: ReviewResult): stri
           : "You may proceed (e.g. commit or continue)."),
     );
     out.push("");
-    if (!summary && comments.length === 0) return out.join("\n").trimEnd();
+    if (!summary && comments.length === 0) {
+      out.push(...viewedNote);
+      return out.join("\n").trimEnd();
+    }
   } else {
     out.push(`# Code review feedback: ${source.title}`);
     if (source.url) out.push(`Source: ${source.url}`);
@@ -99,10 +107,18 @@ export function formatFeedback(source: ReviewSource, result: ReviewResult): stri
           }
           out.push("  ```");
         }
+        if (c.images && c.images.length > 0) {
+          out.push("  Attached images:");
+          for (const img of c.images) {
+            const name = img.name || img.path;
+            out.push(`  - ![${name}](${img.path})`);
+          }
+        }
       }
     }
     out.push("");
   }
 
+  out.push(...viewedNote);
   return out.join("\n").trimEnd();
 }

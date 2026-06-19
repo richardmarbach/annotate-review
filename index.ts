@@ -11,7 +11,16 @@ import {
   gatherGitHubDiff,
   gatherGitLabDiff,
   gatherLocalDiff,
+  gatherPRFullStackDiff,
+  getPRDiffScopeOptions,
+  listGitCommitsAndBranches,
+  listGitHubPRs,
+  listGitLabMRs,
   parseTarget,
+  prHasLocalCheckout,
+  readFileContent,
+  resolvePrSwitchTarget,
+  stageFile,
 } from "./src/sources.ts";
 import type {
   LocalDiffType,
@@ -29,7 +38,7 @@ import {
 import { startHtmlReviewServer } from "./src/html/server.ts";
 import type { HtmlReviewResult, HtmlSource } from "./src/html/types.ts";
 import { openBrowser } from "./src/web/browser.ts";
-import { startReviewServer } from "./src/web/server.ts";
+import { startReviewServer, type DiffProvider } from "./src/web/server.ts";
 
 interface ParsedArgs {
   web: boolean;
@@ -110,10 +119,9 @@ export default function (pi: ExtensionAPI) {
 
   async function runWebReview(
     ctx: ExtensionCommandContext,
-    source: ReviewSource,
-    parsed: ParsedDiff,
+    provider: DiffProvider,
   ): Promise<ReviewResult | null> {
-    const server = await startReviewServer(source, parsed, ctx.signal);
+    const server = await startReviewServer(provider, ctx.signal);
     try {
       const opened = await openBrowser(server.url, exec);
       ctx.ui.notify(
@@ -293,8 +301,90 @@ export default function (pi: ExtensionAPI) {
         return;
       }
 
+      // Stacked PR/MR: offer Layer (platform diff) vs Full stack (default→HEAD,
+      // local checkout only). Comprehension-only; comments post against Layer.
+      // Recomputed on each in-place pr-switch, so it mutates the live provider.
+      const applyPrScope = async (s: ReviewSource, p: ParsedDiff): Promise<void> => {
+        if (!s.pr) {
+          provider.prScopeOptions = undefined;
+          provider.prScope = undefined;
+          return;
+        }
+        const hasLocalCheckout = await prHasLocalCheckout(exec, ctx.cwd, s.pr.headRefName);
+        provider.prScopeOptions = getPRDiffScopeOptions(s.pr, hasLocalCheckout);
+        if (s.pr.stacked && hasLocalCheckout) {
+          const layerSource = s;
+          const layerParsed = p;
+          provider.prScope = async (scope) => {
+            if (scope === "layer") return { source: layerSource, parsed: layerParsed };
+            const full = await gatherPRFullStackDiff(exec, ctx.cwd, layerSource.pr!);
+            return {
+              source: { ...full, kind: layerSource.kind, pr: layerSource.pr },
+              parsed: parseUnifiedDiff(full.diffText),
+            };
+          };
+        } else {
+          provider.prScope = undefined;
+        }
+      };
+
+      let prSwitch: DiffProvider["prSwitch"];
+      if (target.kind === "github" || target.kind === "gitlab") {
+        const prTarget = target;
+        prSwitch = async (ref) => {
+          const next = resolvePrSwitchTarget(prTarget, ref);
+          if ("error" in next) throw new Error(next.error);
+          const newSource =
+            next.kind === "github"
+              ? await gatherGitHubDiff(exec, next)
+              : await gatherGitLabDiff(next, ctx.signal);
+          const newParsed = parseUnifiedDiff(newSource.diffText);
+          if (newParsed.files.length === 0) {
+            throw new Error("That PR/MR has no reviewable changes.");
+          }
+          await applyPrScope(newSource, newParsed);
+          return { source: newSource, parsed: newParsed };
+        };
+      }
+
+      const provider: DiffProvider = {
+        kind: source.kind,
+        source,
+        current: parsed,
+        prSwitch,
+        rediff:
+          target.kind === "local"
+            ? async (opts) => {
+                const next = await gatherLocalDiff(exec, ctx.cwd, opts);
+                return { source: next, parsed: parseUnifiedDiff(next.diffText) };
+              }
+            : undefined,
+        gitInfo:
+          target.kind === "local"
+            ? () => listGitCommitsAndBranches(exec, ctx.cwd)
+            : undefined,
+        fileContent:
+          target.kind === "local"
+            ? (opts, p, side) => readFileContent(exec, ctx.cwd, opts, p, side)
+            : undefined,
+        stage:
+          target.kind === "local"
+            ? (p, staged) => stageFile(exec, ctx.cwd, p, staged)
+            : undefined,
+        prList:
+          target.kind === "github"
+            ? () => listGitHubPRs(exec, target)
+            : target.kind === "gitlab"
+              ? () => listGitLabMRs(target, ctx.signal)
+              : undefined,
+      };
+
+      if (target.kind !== "local") {
+        await applyPrScope(source, parsed);
+      }
+
       const result = web
-        ? await runWebReview(ctx, source, parsed)
+        ? await runWebReview(ctx, provider)
         : await runTuiReview(ctx, source, parsed);
 
       if (!result) {
