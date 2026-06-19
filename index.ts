@@ -13,7 +13,13 @@ import {
   gatherLocalDiff,
   parseTarget,
 } from "./src/sources.ts";
-import type { ParsedDiff, ReviewResult, ReviewSource } from "./src/types.ts";
+import type {
+  LocalDiffType,
+  ParsedDiff,
+  ReviewResult,
+  ReviewSource,
+} from "./src/types.ts";
+import { LOCAL_DIFF_TYPES } from "./src/types.ts";
 import { formatHtmlFeedback } from "./src/html/feedback.ts";
 import {
   gatherHtmlFromFile,
@@ -28,20 +34,61 @@ import { startReviewServer } from "./src/web/server.ts";
 interface ParsedArgs {
   web: boolean;
   renderHtml: boolean;
+  diffType?: LocalDiffType;
+  base?: string;
   rest: string;
+  error?: string;
 }
+
+const DIFF_ALIASES: Record<string, LocalDiffType> = {
+  uncommitted: "uncommitted",
+  staged: "staged",
+  cached: "staged",
+  unstaged: "unstaged",
+  "last-commit": "last-commit",
+  last: "last-commit",
+  branch: "branch",
+};
 
 export function parseArgs(raw: string): ParsedArgs {
   let web = false;
   let renderHtml = false;
+  let diffType: LocalDiffType | undefined;
+  let base: string | undefined;
+  let error: string | undefined;
   const kept: string[] = [];
-  for (const token of raw.split(/\s+/).filter(Boolean)) {
+
+  const setDiff = (value: string) => {
+    const mapped = DIFF_ALIASES[value];
+    if (!mapped) {
+      error = `Unknown --diff value "${value}". Use one of: ${LOCAL_DIFF_TYPES.join(", ")}.`;
+      return;
+    }
+    diffType = mapped;
+  };
+
+  const tokens = raw.split(/\s+/).filter(Boolean);
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
     if (token === "--web" || token === "-w") web = true;
     else if (token === "--tui") web = false;
     else if (token === "--render-html") renderHtml = true;
+    else if (token.startsWith("--diff=")) setDiff(token.slice("--diff=".length));
+    else if (token === "--diff") setDiff(tokens[++i] ?? "");
+    else if (token.startsWith("--base=")) base = token.slice("--base=".length);
+    else if (token === "--base") base = tokens[++i] ?? "";
+    // Shorthand flags for diff types.
+    else if (token === "--staged" || token === "--cached") diffType = "staged";
+    else if (token === "--unstaged") diffType = "unstaged";
+    else if (token === "--last-commit") diffType = "last-commit";
+    else if (token === "--branch") diffType = "branch";
     else kept.push(token);
   }
-  return { web, renderHtml, rest: kept.join(" ") };
+
+  // Supplying a base implies a branch comparison.
+  if (base && !diffType) diffType = "branch";
+
+  return { web, renderHtml, diffType, base, rest: kept.join(" "), error };
 }
 
 export default function (pi: ExtensionAPI) {
@@ -186,9 +233,14 @@ export default function (pi: ExtensionAPI) {
 
   pi.registerCommand("annotate-review", {
     description:
-      "Review uncommitted changes, or a GitHub PR / GitLab MR URL, by annotating the diff and sending feedback to the agent (--web for the browser UI; --render-html <file|url> to annotate a rendered HTML artifact)",
+      "Review local git changes (--diff uncommitted|staged|unstaged|last-commit|branch, --base <ref>), or a GitHub PR / GitLab MR URL, by annotating the diff and sending feedback to the agent (--web for the browser UI; --render-html <file|url> to annotate a rendered HTML artifact)",
     handler: async (args, ctx) => {
-      const { web, renderHtml, rest } = parseArgs(args ?? "");
+      const { web, renderHtml, diffType, base, rest, error } = parseArgs(args ?? "");
+
+      if (error) {
+        ctx.ui.notify(error, "error");
+        return;
+      }
 
       if (renderHtml) {
         await runHtmlAnnotation(ctx, rest);
@@ -217,7 +269,7 @@ export default function (pi: ExtensionAPI) {
       try {
         ctx.ui.setStatus("annotate-review", "Fetching diff…");
         if (target.kind === "local") {
-          source = await gatherLocalDiff(exec, ctx.cwd);
+          source = await gatherLocalDiff(exec, ctx.cwd, { diffType, base });
         } else if (target.kind === "github") {
           source = await gatherGitHubDiff(exec, target);
         } else {
@@ -236,7 +288,7 @@ export default function (pi: ExtensionAPI) {
       const parsed: ParsedDiff = parseUnifiedDiff(source.diffText);
       if (parsed.files.length === 0) {
         const what =
-          target.kind === "local" ? "No uncommitted changes to review." : "This change set is empty.";
+          target.kind === "local" ? `No changes to review (${source.title}).` : "This change set is empty.";
         ctx.ui.notify(what, "info");
         return;
       }
@@ -258,10 +310,19 @@ export default function (pi: ExtensionAPI) {
 
       pi.sendUserMessage(message);
       const n = result.comments.length;
-      ctx.ui.notify(
-        `Sent review feedback (${n} inline comment${n === 1 ? "" : "s"}) to the agent.`,
-        "info",
-      );
+      if (result.approved) {
+        ctx.ui.notify(
+          n > 0
+            ? `Approved with ${n} note${n === 1 ? "" : "s"} — sent to the agent.`
+            : "Approved — sent to the agent.",
+          "info",
+        );
+      } else {
+        ctx.ui.notify(
+          `Sent review feedback (${n} inline comment${n === 1 ? "" : "s"}) to the agent.`,
+          "info",
+        );
+      }
     },
   });
 }

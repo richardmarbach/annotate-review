@@ -33,6 +33,25 @@ export interface ParsedDiff {
 
 export type ReviewSourceKind = "local" | "github" | "gitlab";
 
+/**
+ * What a local (git) review compares. Mirrors the diff-type picker from
+ * plannotator's code review.
+ */
+export type LocalDiffType =
+  | "uncommitted"
+  | "staged"
+  | "unstaged"
+  | "last-commit"
+  | "branch";
+
+export const LOCAL_DIFF_TYPES: LocalDiffType[] = [
+  "uncommitted",
+  "staged",
+  "unstaged",
+  "last-commit",
+  "branch",
+];
+
 export interface ReviewSource {
   kind: ReviewSourceKind;
   title: string;
@@ -42,6 +61,24 @@ export interface ReviewSource {
 }
 
 export type CommentSide = "old" | "new";
+
+/** Conventional-comment style labels for an inline review comment. */
+export type CommentLabel =
+  | "praise"
+  | "nitpick"
+  | "suggestion"
+  | "issue"
+  | "question"
+  | "todo";
+
+export const COMMENT_LABELS: CommentLabel[] = [
+  "praise",
+  "nitpick",
+  "suggestion",
+  "issue",
+  "question",
+  "todo",
+];
 
 export interface LineComment {
   file: string;
@@ -53,9 +90,15 @@ export interface LineComment {
   /** Selected code; multiple lines are joined with "\n". */
   lineContent: string;
   body: string;
+  /** Optional conventional-comment label. */
+  label?: CommentLabel;
+  /** Optional suggested replacement code for the anchored line(s). */
+  suggestion?: string;
 }
 
 export interface ReviewResult {
   summary: string;
   comments: LineComment[];
+  /** True when the reviewer approved the change instead of requesting work. */
+  approved?: boolean;
 }

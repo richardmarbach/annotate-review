@@ -1,7 +1,16 @@
 import { randomBytes } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import { renderPage } from "./page.ts";
-import type { LineComment, ParsedDiff, ReviewResult, ReviewSource } from "../types.ts";
+import {
+  COMMENT_LABELS,
+  type CommentLabel,
+  type LineComment,
+  type ParsedDiff,
+  type ReviewResult,
+  type ReviewSource,
+} from "../types.ts";
+
+const LABEL_SET = new Set<string>(COMMENT_LABELS);
 
 export interface ReviewServer {
   url: string;
@@ -40,6 +49,10 @@ function sanitizeComments(input: unknown): LineComment[] {
     if (!body) continue;
     const line = Number.isFinite(c.line) ? Number(c.line) : 0;
     const endLine = Number.isFinite(c.endLine) ? Math.max(Number(c.endLine), line) : line;
+    const label =
+      typeof c.label === "string" && LABEL_SET.has(c.label) ? (c.label as CommentLabel) : undefined;
+    const suggestion =
+      typeof c.suggestion === "string" && c.suggestion.trim() ? c.suggestion : undefined;
     out.push({
       file: c.file,
       side: c.side === "old" ? "old" : "new",
@@ -47,6 +60,8 @@ function sanitizeComments(input: unknown): LineComment[] {
       endLine,
       lineContent: typeof c.lineContent === "string" ? c.lineContent : "",
       body,
+      label,
+      suggestion,
     });
   }
   return out;
@@ -112,8 +127,9 @@ export function startReviewServer(
           const parsedBody = JSON.parse((await readBody(req)) || "{}") as Record<string, unknown>;
           const summary = typeof parsedBody.summary === "string" ? parsedBody.summary : "";
           const comments = sanitizeComments(parsedBody.comments);
+          const approved = parsedBody.approved === true;
           json(200, { ok: true });
-          finish({ summary, comments });
+          finish({ summary, comments, approved });
         } catch {
           json(400, { error: "bad request" });
         }

@@ -98,3 +98,66 @@ test("old-side range uses the old lines label", () => {
   });
   assert.match(msg!, /\*\*old lines 4\u20137:\*\*/);
 });
+
+test("renders a conventional label tag before the anchor", () => {
+  const msg = formatFeedback(source, {
+    summary: "",
+    comments: [
+      {
+        file: "a.ts",
+        side: "new",
+        line: 5,
+        endLine: 5,
+        lineContent: "code",
+        body: "consider extracting",
+        label: "suggestion",
+      },
+    ],
+  });
+  assert.match(msg!, /\*\*\[Suggestion\]\*\* \*\*line 5:\*\*/);
+});
+
+test("renders a suggested change block", () => {
+  const msg = formatFeedback(source, {
+    summary: "",
+    comments: [
+      {
+        file: "a.ts",
+        side: "new",
+        line: 5,
+        endLine: 5,
+        lineContent: "const x=1",
+        body: "use const",
+        suggestion: "const x = 1;",
+      },
+    ],
+  });
+  assert.match(msg!, /Suggested change:/);
+  assert.match(msg!, /```suggestion\n  const x = 1;\n  ```/);
+});
+
+test("an approval with no comments still produces a message", () => {
+  const msg = formatFeedback(source, { summary: "", comments: [], approved: true });
+  assert.ok(msg);
+  assert.match(msg!, /# Code review approved: Uncommitted changes on main/);
+  assert.match(msg!, /approved this change/);
+  assert.doesNotMatch(msg!, /## Inline comments/);
+});
+
+test("an approval can still carry optional notes and comments", () => {
+  const msg = formatFeedback(source, {
+    summary: "nice work",
+    comments: [
+      { file: "a.ts", side: "new", line: 1, endLine: 1, lineContent: "x", body: "tiny nit", label: "nitpick" },
+    ],
+    approved: true,
+  });
+  assert.match(msg!, /# Code review approved/);
+  assert.match(msg!, /Optional notes follow/);
+  assert.match(msg!, /## Overall notes/);
+  assert.match(msg!, /\*\*\[Nitpick\]\*\*/);
+});
+
+test("a non-approval with empty everything is still null", () => {
+  assert.equal(formatFeedback(source, { summary: "", comments: [], approved: false }), null);
+});

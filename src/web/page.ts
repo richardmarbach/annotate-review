@@ -81,11 +81,32 @@ export function renderPage(token: string): string {
     border-top: 1px dashed var(--border); }
   .cmt { background: var(--bg); border: 1px solid var(--border); border-left: 3px solid var(--warn);
     border-radius: 6px; padding: 8px 10px; margin-bottom: 8px; }
-  .cmt .loc { font-size: 11px; color: var(--accent); margin-bottom: 4px; }
+  .cmt .loc { font-size: 11px; color: var(--accent); margin-bottom: 4px;
+    display: flex; align-items: center; gap: 8px; }
   .cmt .body { white-space: pre-wrap; }
   .cmt .row { display: flex; gap: 8px; margin-top: 6px; }
   .cmt .row button { padding: 2px 8px; font-size: 12px; }
+  .tag { font-size: 10px; text-transform: uppercase; letter-spacing: .04em;
+    padding: 1px 6px; border-radius: 999px; border: 1px solid var(--border);
+    color: var(--text); background: var(--panel2); }
+  .tag.praise { color: var(--add-fg); border-color: var(--add-fg); }
+  .tag.nitpick { color: var(--muted); }
+  .tag.suggestion { color: var(--accent); border-color: var(--accent); }
+  .tag.issue { color: var(--del-fg); border-color: var(--del-fg); }
+  .tag.question { color: var(--warn); border-color: var(--warn); }
+  .tag.todo { color: var(--warn); }
+  .sug { margin-top: 6px; border: 1px solid var(--add-gutter); border-left: 3px solid var(--add-fg);
+    border-radius: 6px; background: var(--add-bg); padding: 6px 8px; }
+  .sug .sug-h { font-size: 10px; text-transform: uppercase; letter-spacing: .04em;
+    color: var(--add-fg); margin-bottom: 3px; }
+  .sug pre { margin: 0; white-space: pre-wrap; word-break: break-word;
+    font-family: ui-monospace, monospace; font-size: 12px; }
+  select { font: inherit; background: var(--bg); color: var(--text);
+    border: 1px solid var(--border); border-radius: 6px; padding: 4px 6px; }
   .editor .loc { font-size: 11px; color: var(--accent); margin-bottom: 4px; }
+  .editor .fields { display: flex; flex-direction: column; gap: 6px; }
+  .editor .toolbar { display: flex; gap: 8px; align-items: center; margin-bottom: 4px; }
+  .editor .toolbar label { font-size: 11px; color: var(--muted); }
   .editor .row { display: flex; gap: 8px; margin-top: 6px; justify-content: flex-end; }
   .empty { color: var(--muted); padding: 40px; text-align: center; }
   .done { max-width: 520px; margin: 80px auto; text-align: center; }
@@ -103,7 +124,8 @@ const api = (path, opts={}) => fetch(path, {
   ...opts, headers: { "x-review-token": TOKEN, "content-type": "application/json", ...(opts.headers||{}) }
 });
 const esc = (s) => (s==null?"":String(s)).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
-const comments = new Map(); // id -> {file, side, line, endLine, content, body, lo?, hi?, fileLevel?}
+const comments = new Map(); // id -> {file, side, line, endLine, content, body, label?, suggestion?, lo?, hi?, fileLevel?}
+const LABELS = ["praise","nitpick","suggestion","issue","question","todo"];
 let DATA = null;
 let drag = null;           // {file, start, end} during a drag-select
 
@@ -194,6 +216,7 @@ function render(){
     + (s.url?'<a href="'+esc(s.url)+'" target="_blank" class="meta">source ↗</a>':'')
     + '<span class="pill">'+total+' comment'+(total===1?'':'s')+'</span>'
     + '<button class="ghost" onclick="cancel()">Cancel</button>'
+    + '<button class="ghost" onclick="approve()">Approve</button>'
     + '<button class="primary" onclick="submit()">Submit review</button></header>'
     + '<div class="layout"><nav>'+nav+'</nav><main>'+main+'</main></div>';
 }
@@ -216,17 +239,27 @@ function editingMatches(file, ridx){
 function renderCell(list, ed, file, ridx){
   let html = "";
   for(const [id, c] of list){
-    html += '<div class="cmt"><div class="loc">'+esc(labelFor(c))+'</div>'
-      + '<div class="body">'+esc(c.body)+'</div>'
+    const tag = c.label ? '<span class="tag '+esc(c.label)+'">'+esc(c.label)+'</span>' : '';
+    const sug = (c.suggestion && c.suggestion.trim())
+      ? '<div class="sug"><div class="sug-h">suggested change</div><pre>'+esc(c.suggestion)+'</pre></div>' : '';
+    html += '<div class="cmt"><div class="loc">'+tag+'<span>'+esc(labelFor(c))+'</span></div>'
+      + '<div class="body">'+esc(c.body)+'</div>'+sug
       + '<div class="row"><button onclick="editComment(\\''+id+'\\')">Edit</button>'
       + '<button onclick="deleteComment(\\''+id+'\\')">Delete</button></div></div>';
   }
   if(ed){
     const loc = ed.fileLevel ? "file note"
       : (ed.endRidx>ed.startRidx ? "lines "+(rangeLabel(file, ed.startRidx, ed.endRidx)) : "this line");
+    let opts = '<option value="">no label</option>';
+    for(const L of LABELS){ opts += '<option value="'+L+'"'+(ed.label===L?' selected':'')+'>'+L+'</option>'; }
     html += '<div class="editor"><div class="loc">'+esc(loc)+'</div>'
+      + '<div class="toolbar"><label for="edlabel">Label</label><select id="edlabel">'+opts+'</select></div>'
+      + '<div class="fields">'
       + '<textarea id="ed" rows="2" placeholder="Write a comment… (Ctrl+Enter to save)" '
       + 'onkeydown="if(event.ctrlKey&&event.key===\\'Enter\\'){save()}">'+esc(ed.prefill||"")+'</textarea>'
+      + '<textarea id="edsug" rows="2" placeholder="Suggested replacement code (optional)" '
+      + 'onkeydown="if(event.ctrlKey&&event.key===\\'Enter\\'){save()}">'+esc(ed.prefillSug||"")+'</textarea>'
+      + '</div>'
       + '<div class="row"><button onclick="cancelEdit()">Cancel</button>'
       + '<button class="primary" onclick="save()">Save</button></div></div>';
   }
@@ -293,15 +326,17 @@ function focusEditor(){ const e = document.getElementById("ed"); if(e){ e.focus(
 function save(){
   const ed = window.__editing; if(!ed) return;
   const ta = document.getElementById("ed"); const v = ta ? ta.value.trim() : "";
+  const sugEl = document.getElementById("edsug"); const sug = sugEl ? sugEl.value.trim() : "";
+  const labEl = document.getElementById("edlabel"); const label = (labEl && LABELS.includes(labEl.value)) ? labEl.value : undefined;
   if(ed.fileLevel){
     const id = "F|"+ed.file;
-    if(v) comments.set(id, {file:ed.file, fileLevel:true, side:"new", line:0, endLine:0, content:"", body:v});
+    if(v||sug) comments.set(id, {file:ed.file, fileLevel:true, side:"new", line:0, endLine:0, content:"", body:v, label, suggestion:sug||undefined});
     else comments.delete(id);
   } else {
     const lines=[]; for(let r=ed.startRidx; r<=ed.endRidx; r++){ const d=window.__ld[ed.file+"::"+r]; if(d) lines.push(d); }
     const a = resolveAnchorJS(lines);
     const id = "R|"+ed.file+"|"+ed.startRidx+"|"+ed.endRidx;
-    if(v) comments.set(id, {file:ed.file, side:a.side, line:a.line, endLine:a.endLine, content:a.content, body:v, lo:ed.startRidx, hi:ed.endRidx});
+    if(v||sug) comments.set(id, {file:ed.file, side:a.side, line:a.line, endLine:a.endLine, content:a.content, body:v, label, suggestion:sug||undefined, lo:ed.startRidx, hi:ed.endRidx});
     else comments.delete(id);
   }
   window.__editing = null; render();
@@ -309,20 +344,29 @@ function save(){
 function editComment(id){
   const c = comments.get(id); if(!c) return;
   window.__editing = c.fileLevel
-    ? { file:c.file, fileLevel:true, prefill:c.body }
-    : { file:c.file, startRidx:c.lo, endRidx:c.hi, prefill:c.body };
+    ? { file:c.file, fileLevel:true, prefill:c.body, prefillSug:c.suggestion||"", label:c.label }
+    : { file:c.file, startRidx:c.lo, endRidx:c.hi, prefill:c.body, prefillSug:c.suggestion||"", label:c.label };
   comments.delete(id); render(); focusEditor();
 }
 function deleteComment(id){ comments.delete(id); render(); }
 function cancelEdit(){ window.__editing = null; render(); }
 
-async function submit(){
+function collectComments(){
   const out = [];
   for(const c of comments.values()){
-    out.push({ file:c.file, side:c.side, line:c.line, endLine:c.endLine, lineContent:c.content, body:c.body });
+    out.push({ file:c.file, side:c.side, line:c.line, endLine:c.endLine, lineContent:c.content, body:c.body, label:c.label, suggestion:c.suggestion });
   }
-  await api("/api/submit", { method:"POST", body: JSON.stringify({ summary: window.__summary||"", comments: out }) });
+  return out;
+}
+async function submit(){
+  const out = collectComments();
+  await api("/api/submit", { method:"POST", body: JSON.stringify({ summary: window.__summary||"", comments: out, approved:false }) });
   finish("Review submitted", out.length + " comment" + (out.length===1?"":"s") + " sent to the agent.");
+}
+async function approve(){
+  const out = collectComments();
+  await api("/api/submit", { method:"POST", body: JSON.stringify({ summary: window.__summary||"", comments: out, approved:true }) });
+  finish("Review approved", out.length ? ("Approved with "+out.length+" note"+(out.length===1?"":"s")+".") : "Approval sent to the agent.");
 }
 async function cancel(){
   await api("/api/cancel", { method:"POST", body:"{}" });

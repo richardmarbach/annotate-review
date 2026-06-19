@@ -76,6 +76,52 @@ test("serves the page and review payload, and resolves on submit", async () => {
   }
 });
 
+test("submit captures labels, suggestions, and the approved flag", async () => {
+  const server = await startReviewServer(source, parsed);
+  const token = tokenFromUrl(server.url);
+  const origin = `http://127.0.0.1:${server.port}`;
+  try {
+    await fetch(`${origin}/api/submit`, {
+      method: "POST",
+      headers: { "x-review-token": token, "content-type": "application/json" },
+      body: JSON.stringify({
+        summary: "",
+        approved: true,
+        comments: [
+          {
+            file: "src/foo.ts",
+            side: "new",
+            line: 2,
+            lineContent: "new",
+            body: "tighten this",
+            label: "suggestion",
+            suggestion: "const value = next;",
+          },
+          {
+            file: "src/foo.ts",
+            side: "new",
+            line: 1,
+            lineContent: "keep",
+            body: "bad label dropped",
+            label: "not-a-real-label",
+            suggestion: "   ",
+          },
+        ],
+      }),
+    });
+    const result = await server.result;
+    assert.ok(result);
+    assert.equal(result!.approved, true);
+    assert.equal(result!.comments.length, 2);
+    assert.equal(result!.comments[0].label, "suggestion");
+    assert.equal(result!.comments[0].suggestion, "const value = next;");
+    assert.equal(result!.comments[1].label, undefined); // invalid label dropped
+    assert.equal(result!.comments[1].suggestion, undefined); // blank suggestion dropped
+  } finally {
+    server.close();
+  }
+});
+
 test("status reports open then closed", async () => {
   const server = await startReviewServer(source, parsed);
   const token = tokenFromUrl(server.url);

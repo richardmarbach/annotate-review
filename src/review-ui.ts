@@ -8,13 +8,23 @@ import {
 } from "@earendil-works/pi-tui";
 import { type AnchorLine, resolveAnchor } from "./anchor.ts";
 import { countChanges, fileStatusLabel } from "./diff.ts";
-import type {
-  DiffFile,
-  LineComment,
-  ParsedDiff,
-  ReviewResult,
-  ReviewSource,
+import {
+  COMMENT_LABELS,
+  type CommentLabel,
+  type DiffFile,
+  type LineComment,
+  type ParsedDiff,
+  type ReviewResult,
+  type ReviewSource,
 } from "./types.ts";
+
+/** Label cycle order: none, then each conventional label. */
+const LABEL_CYCLE: (CommentLabel | undefined)[] = [undefined, ...COMMENT_LABELS];
+
+function nextLabel(label: CommentLabel | undefined): CommentLabel | undefined {
+  const idx = LABEL_CYCLE.indexOf(label ?? undefined);
+  return LABEL_CYCLE[(idx + 1) % LABEL_CYCLE.length];
+}
 
 interface Theme {
   fg(color: string, text: string): string;
@@ -52,9 +62,12 @@ interface CommentEntry {
   line: number;
   endLine: number;
   content: string;
+  label?: CommentLabel;
+  suggestion?: string;
 }
 
 type Mode = "navigate" | "comment" | "summary";
+type InputField = "body" | "suggestion";
 
 export class ReviewComponent implements Component {
   private rows: Row[] = [];
@@ -70,7 +83,9 @@ export class ReviewComponent implements Component {
   private scrollTop = 0;
   private mode: Mode = "navigate";
   private inputBuffer = "";
+  private inputField: InputField = "body";
   private pendingAnchor: CommentEntry | null = null;
+  private approved = false;
   private selectionAnchorKey: string | null = null;
   private statusMsg = "";
 
@@ -127,9 +142,16 @@ export class ReviewComponent implements Component {
       const list = this.comments.get(key);
       if (!list) return;
       for (const entry of list) {
-        rows.push({ type: "comment", text: this.rangeLabel(entry), tone: "label" });
+        const tag = entry.label ? `[${entry.label}] ` : "";
+        rows.push({ type: "comment", text: tag + this.rangeLabel(entry), tone: "label" });
         for (const bodyLine of entry.body.split("\n")) {
           rows.push({ type: "comment", text: bodyLine, tone: "body" });
+        }
+        if (entry.suggestion !== undefined && entry.suggestion.trim()) {
+          rows.push({ type: "comment", text: "suggested:", tone: "body" });
+          for (const sugLine of entry.suggestion.split("\n")) {
+            rows.push({ type: "comment", text: "  " + sugLine, tone: "body" });
+          }
         }
       }
     };
@@ -263,6 +285,18 @@ export class ReviewComponent implements Component {
   }
 
   private handleInputMode(data: string): void {
+    if (this.mode === "comment" && this.pendingAnchor) {
+      if (matchesKey(data, Key.ctrl("l"))) {
+        this.pendingAnchor.label = nextLabel(this.pendingAnchor.label);
+        this.tui.requestRender();
+        return;
+      }
+      if (matchesKey(data, Key.ctrl("g"))) {
+        this.toggleInputField();
+        this.tui.requestRender();
+        return;
+      }
+    }
     if (matchesKey(data, Key.enter)) {
       this.commitInput();
       this.tui.requestRender();
@@ -271,6 +305,7 @@ export class ReviewComponent implements Component {
     if (matchesKey(data, Key.escape)) {
       this.mode = "navigate";
       this.inputBuffer = "";
+      this.inputField = "body";
       this.pendingAnchor = null;
       this.tui.requestRender();
       return;
@@ -300,14 +335,36 @@ export class ReviewComponent implements Component {
     return true;
   }
 
+  /** Stash the current buffer into the active field, then switch fields. */
+  private toggleInputField(): void {
+    if (!this.pendingAnchor) return;
+    if (this.inputField === "body") {
+      this.pendingAnchor.body = this.inputBuffer;
+      this.inputField = "suggestion";
+      this.inputBuffer = this.pendingAnchor.suggestion ?? "";
+    } else {
+      this.pendingAnchor.suggestion = this.inputBuffer;
+      this.inputField = "body";
+      this.inputBuffer = this.pendingAnchor.body ?? "";
+    }
+  }
+
   private commitInput(): void {
-    const text = this.inputBuffer.trim();
     if (this.mode === "summary") {
       this.summary = this.inputBuffer;
-      this.statusMsg = text ? "summary saved" : "summary cleared";
+      this.statusMsg = this.inputBuffer.trim() ? "summary saved" : "summary cleared";
     } else if (this.mode === "comment" && this.pendingAnchor) {
-      if (text) {
-        const entry = { ...this.pendingAnchor, body: this.inputBuffer };
+      // Fold the active buffer back into its field before committing.
+      if (this.inputField === "body") this.pendingAnchor.body = this.inputBuffer;
+      else this.pendingAnchor.suggestion = this.inputBuffer;
+
+      const body = this.pendingAnchor.body.trim();
+      const suggestion = (this.pendingAnchor.suggestion ?? "").trim();
+      if (body || suggestion) {
+        const entry: CommentEntry = {
+          ...this.pendingAnchor,
+          suggestion: suggestion ? this.pendingAnchor.suggestion : undefined,
+        };
         const list = this.comments.get(entry.endKey) ?? [];
         list.push(entry);
         this.comments.set(entry.endKey, list);
@@ -317,6 +374,7 @@ export class ReviewComponent implements Component {
     }
     this.mode = "navigate";
     this.inputBuffer = "";
+    this.inputField = "body";
     this.pendingAnchor = null;
     this.selectionAnchorKey = null;
     this.rebuildRows();
@@ -349,6 +407,11 @@ export class ReviewComponent implements Component {
       this.editComment();
     } else if (data === "x") {
       this.deleteComment();
+    } else if (data === "l") {
+      this.cycleRowLabel();
+    } else if (data === "a") {
+      this.submit(true);
+      return;
     } else if (data === "m") {
       this.mode = "summary";
       this.inputBuffer = this.summary;
@@ -441,6 +504,7 @@ export class ReviewComponent implements Component {
     this.mode = "comment";
     this.pendingAnchor = entry;
     this.inputBuffer = "";
+    this.inputField = "body";
     this.statusMsg = "";
   }
 
@@ -455,10 +519,26 @@ export class ReviewComponent implements Component {
     // Edit the most recent comment anchored at this row; collapse into the buffer.
     const entry = list[list.length - 1];
     this.mode = "comment";
-    this.pendingAnchor = { ...entry, body: "" };
+    this.pendingAnchor = { ...entry };
+    this.inputField = "body";
     this.inputBuffer = entry.body;
     list.pop();
     if (list.length === 0) this.comments.delete(key);
+    this.rebuildRows();
+  }
+
+  /** Cycle the conventional label of the last comment anchored at the current row. */
+  private cycleRowLabel(): void {
+    const key = this.currentKey();
+    if (!key) return;
+    const list = this.comments.get(key);
+    if (!list || list.length === 0) {
+      this.statusMsg = "no comment here to label";
+      return;
+    }
+    const entry = list[list.length - 1];
+    entry.label = nextLabel(entry.label);
+    this.statusMsg = entry.label ? `label: ${entry.label}` : "label cleared";
     this.rebuildRows();
   }
 
@@ -491,7 +571,7 @@ export class ReviewComponent implements Component {
     this.cursor = fileIdx[target];
   }
 
-  private submit(): void {
+  private submit(approved = false): void {
     const comments: LineComment[] = [];
     for (const entries of this.comments.values()) {
       for (const e of entries) {
@@ -502,10 +582,12 @@ export class ReviewComponent implements Component {
           endLine: e.endLine,
           lineContent: e.content,
           body: e.body,
+          label: e.label,
+          suggestion: e.suggestion?.trim() ? e.suggestion : undefined,
         });
       }
     }
-    this.done({ summary: this.summary, comments });
+    this.done({ summary: this.summary, comments, approved });
   }
 
   // ---- rendering ----
@@ -650,18 +732,26 @@ export class ReviewComponent implements Component {
     // Footer
     out.push(t.fg("border", "─".repeat(width)));
     if (this.mode === "comment" || this.mode === "summary") {
-      const label =
-        this.mode === "summary"
-          ? "overall summary"
-          : this.pendingAnchor
-            ? `comment (${this.rangeLabel(this.pendingAnchor)})`
-            : "comment";
-      out.push(t.fg("accent", `${label} (enter to save, esc to cancel):`));
+      let label: string;
+      if (this.mode === "summary") {
+        label = "overall summary";
+      } else if (this.pendingAnchor) {
+        const field = this.inputField === "suggestion" ? "suggestion" : "comment";
+        const tag = this.pendingAnchor.label ? ` [${this.pendingAnchor.label}]` : "";
+        label = `${field} (${this.rangeLabel(this.pendingAnchor)})${tag}`;
+      } else {
+        label = "comment";
+      }
+      const hints =
+        this.mode === "comment"
+          ? " — enter save • ^G body/suggestion • ^L label • esc cancel"
+          : " (enter to save, esc to cancel)";
+      out.push(t.fg("accent", `${label}${hints}:`));
       out.push(truncateToWidth("> " + this.inputBuffer + t.fg("accent", "▏"), width));
     } else {
       const help = this.selectionAnchorKey
         ? "selecting • move to extend • c comment • esc clear • ^S submit"
-        : "↑↓/jk move • v select • n/p file • c comment • e edit • x delete • m summary • ^S submit • q quit";
+        : "↑↓/jk move • v select • n/p file • c comment • e edit • x del • l label • m summary • a approve • ^S submit • q quit";
       out.push(t.fg("dim", truncateToWidth(help, width)));
       out.push(t.fg("muted", truncateToWidth(this.statusMsg, width)));
     }

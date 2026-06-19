@@ -19,6 +19,10 @@ review and HTML annotation flows.
 /annotate-review --web             # Review in the browser instead of the TUI
 /annotate-review --web <pr-url>    # ...works with PR/MR URLs too
 
+/annotate-review --diff staged     # Choose what local diff to review (see below)
+/annotate-review --branch          # Compare your branch against its base branch
+/annotate-review --base develop    # ...or against a specific branch/commit
+
 /annotate-review --render-html report.html          # Render & annotate a local HTML artifact
 /annotate-review --render-html https://example.com  # Fetch & annotate any web page
 ```
@@ -27,6 +31,8 @@ Examples:
 
 ```
 /annotate-review
+/annotate-review --diff last-commit
+/annotate-review --base origin/main
 /annotate-review https://github.com/owner/repo/pull/42
 /annotate-review --web https://gitlab.com/group/project/-/merge_requests/7
 /annotate-review --render-html docs/preview.html
@@ -35,6 +41,42 @@ Examples:
 Flags: `--web` / `-w` open the browser review surface; `--tui` forces the
 terminal UI (the default); `--render-html <file|url>` switches to HTML artifact
 annotation (always in the browser).
+
+## Choosing what to review (local diffs)
+
+For local (git) reviews, pick what the diff compares with `--diff <type>` (or the
+matching shorthand flag):
+
+| `--diff` value | Shorthand | What it shows |
+|----------------|-----------|----------------|
+| `uncommitted` (default) | | Working tree vs `HEAD`, plus untracked files |
+| `staged` | `--staged` / `--cached` | Only what's staged (what `git commit` would include) |
+| `unstaged` | `--unstaged` | Working-tree changes not yet staged, plus untracked files |
+| `last-commit` | `--last-commit` | The diff introduced by the most recent commit |
+| `branch` | `--branch` | Your branch's commits vs its base branch (a PR-style self-review) |
+
+For `branch`, the base defaults to the repo's default branch (`origin/HEAD`, else
+`main`/`master`). Pass `--base <branch|commit>` to compare against any ref — for
+example `--base develop` or `--base HEAD~5`. Supplying `--base` implies
+`--diff branch`.
+
+## Conventional labels, suggestions, and approval
+
+Inline comments support extra **code-review** structure:
+
+- **Conventional labels** — tag a comment as `praise`, `nitpick`, `suggestion`,
+  `issue`, `question`, or `todo`. The label is included in the feedback the
+  agent receives.
+- **Code suggestions** — attach a suggested replacement to a comment. It's sent
+  to the agent inside a ```` ```suggestion ```` block alongside your note.
+- **Approve** — submit the review as an approval (no blocking changes
+  requested) instead of "send feedback". Any optional notes still go along.
+
+In the browser UI each comment editor has a label dropdown and a suggestion
+field, and the header has an **Approve** button. In the terminal UI use `l` to
+cycle a comment's label, `Ctrl+G` to switch between the comment body and its
+suggestion while editing, `Ctrl+L` to set the label while editing, and `a` to
+approve.
 
 ## Annotate HTML artifacts
 
@@ -62,7 +104,9 @@ HTML.
 ## What it does
 
 1. **Fetches the diff** for the requested target:
-   - *uncommitted* — working-tree changes vs `HEAD` plus untracked files (`git`).
+   - *local (git)* — choose the comparison with `--diff`: uncommitted (default),
+     staged, unstaged, last commit, or your branch vs its base (`--branch` /
+     `--base <ref>`). See [Choosing what to review](#choosing-what-to-review-local-diffs).
    - *GitHub PR* — via the `gh` CLI (`gh pr diff` / `gh pr view`).
    - *GitLab MR* — via the GitLab REST API.
 2. **Opens an interactive diff annotator**:
@@ -78,10 +122,15 @@ HTML.
      closes automatically when the review is submitted or cancelled (from the
      browser or the terminal).
 3. **Sends structured feedback to the agent** as a markdown message describing
-   every inline comment (with file + line anchors and the relevant code) and your
-   overall notes, so the agent can act on the review.
+   every inline comment (with file + line anchors, the relevant code, any
+   conventional label, and any code suggestion) and your overall notes, so the
+   agent can act on the review. You can instead **approve** the change, which
+   sends an approval message (with any optional notes) rather than a change
+   request.
 
-Comments can target a **single line, a whole file, or a multi-line section**.
+Comments can target a **single line, a whole file, or a multi-line section**,
+and each can carry a conventional label (`praise`, `nitpick`, `suggestion`,
+`issue`, `question`, `todo`) and a suggested code replacement.
 
 ## Keyboard shortcuts (terminal review UI)
 
@@ -95,9 +144,14 @@ Comments can target a **single line, a whole file, or a multi-line section**.
 | `c` or `Enter` | Comment on the current line, the selected section, or the file header |
 | `e` | Edit existing comment(s) on the current row |
 | `x` | Delete comment(s) on the current row |
+| `l` | Cycle the conventional label on the comment under the cursor |
 | `m` | Edit the overall review summary |
+| `a` | Approve (submit as an approval, with any optional notes) |
 | `Ctrl+S` or `S` | Submit the review (sends feedback) |
 | `q` | Cancel (sends nothing) |
+
+While editing a comment: `Ctrl+G` toggles between the comment body and a code
+suggestion, and `Ctrl+L` cycles the conventional label.
 | `Esc` | Clear the active selection, or cancel if none |
 
 While typing a comment: `Enter` saves, `Esc` cancels, `Ctrl+U` clears the line.

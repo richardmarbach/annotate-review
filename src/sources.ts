@@ -1,5 +1,5 @@
 import { gitlabChangesToUnifiedDiff, type GitLabChange } from "./diff.ts";
-import type { ReviewSource } from "./types.ts";
+import type { LocalDiffType, ReviewSource } from "./types.ts";
 
 export interface ExecResult {
   stdout: string;
@@ -71,48 +71,133 @@ async function hasCommits(exec: Exec, cwd: string): Promise<boolean> {
   return r.code === 0;
 }
 
-/** Gather uncommitted changes (tracked working-tree changes + untracked files). */
-export async function gatherLocalDiff(exec: Exec, cwd: string): Promise<ReviewSource> {
+export interface LocalDiffOptions {
+  /** What to compare. Defaults to "uncommitted". */
+  diffType?: LocalDiffType;
+  /** Base ref (branch or commit) for diffType "branch". Defaults to the repo's default branch. */
+  base?: string;
+}
+
+/** Resolve the repository's default branch (origin/HEAD, else main/master). */
+async function resolveDefaultBranch(
+  exec: Exec,
+  gitArgs: (a: string[]) => string[],
+): Promise<string | null> {
+  const head = await exec("git", gitArgs(["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"]));
+  if (head.code === 0) {
+    const ref = head.stdout.trim().replace(/^refs\/remotes\//, "");
+    if (ref) return ref;
+  }
+  for (const cand of ["main", "master"]) {
+    const r = await exec("git", gitArgs(["rev-parse", "--verify", "--quiet", cand]));
+    if (r.code === 0 && r.stdout.trim()) return cand;
+  }
+  return null;
+}
+
+async function emptyTreeHash(exec: Exec, gitArgs: (a: string[]) => string[]): Promise<string> {
+  const r = await exec("git", gitArgs(["hash-object", "-t", "tree", "/dev/null"]));
+  return r.stdout.trim();
+}
+
+async function collectUntracked(
+  exec: Exec,
+  gitArgs: (a: string[]) => string[],
+  parts: string[],
+): Promise<void> {
+  const untracked = await exec("git", gitArgs(["ls-files", "--others", "--exclude-standard"]));
+  const files = untracked.stdout.split("\n").map((s) => s.trim()).filter(Boolean);
+  for (const f of files) {
+    // --no-index exits non-zero when files differ; that's expected.
+    const d = await exec("git", gitArgs(["diff", "--no-index", "--", "/dev/null", f]));
+    if (d.stdout.trim()) parts.push(d.stdout.replace(/\n$/, ""));
+  }
+}
+
+/**
+ * Gather a local (git) diff. The `diffType` selects what to compare, mirroring
+ * plannotator's diff-type picker:
+ *   - uncommitted (default): working tree vs HEAD, plus untracked files
+ *   - staged: index vs HEAD
+ *   - unstaged: working tree vs index, plus untracked files
+ *   - last-commit: the most recent commit (HEAD~1..HEAD)
+ *   - branch: committed changes on this branch vs `base` (default branch)
+ */
+export async function gatherLocalDiff(
+  exec: Exec,
+  cwd: string,
+  options: LocalDiffOptions = {},
+): Promise<ReviewSource> {
   const gitArgs = (args: string[]) => ["-C", cwd, "-c", "core.quotePath=false", ...args];
+  const diffType: LocalDiffType = options.diffType ?? "uncommitted";
 
   const isRepo = await exec("git", gitArgs(["rev-parse", "--is-inside-work-tree"]));
   if (isRepo.code !== 0) {
     throw new Error("Not inside a git repository.");
   }
 
-  const parts: string[] = [];
-
-  if (await hasCommits(exec, cwd)) {
-    const tracked = await exec("git", gitArgs(["diff", "HEAD"]));
-    if (tracked.stdout.trim()) parts.push(tracked.stdout.replace(/\n$/, ""));
-  } else {
-    // No commits yet: diff the working tree against the empty tree so each
-    // tracked file shows once as a clean addition.
-    const emptyTree = await exec("git", gitArgs(["hash-object", "-t", "tree", "/dev/null"]));
-    const tree = emptyTree.stdout.trim();
-    if (tree) {
-      const tracked = await exec("git", gitArgs(["diff", tree]));
-      if (tracked.stdout.trim()) parts.push(tracked.stdout.replace(/\n$/, ""));
-    }
-  }
-
-  const untracked = await exec(
-    "git",
-    gitArgs(["ls-files", "--others", "--exclude-standard"]),
-  );
-  const untrackedFiles = untracked.stdout.split("\n").map((s) => s.trim()).filter(Boolean);
-  for (const f of untrackedFiles) {
-    // --no-index exits non-zero when files differ; that's expected.
-    const d = await exec("git", gitArgs(["diff", "--no-index", "--", "/dev/null", f]));
-    if (d.stdout.trim()) parts.push(d.stdout.replace(/\n$/, ""));
-  }
-
+  const committed = await hasCommits(exec, cwd);
   const branch = await exec("git", gitArgs(["rev-parse", "--abbrev-ref", "HEAD"]));
   const branchName = branch.stdout.trim() || "unknown";
+  const parts: string[] = [];
+  let title: string;
+
+  if (diffType === "staged") {
+    const cmp = committed ? "HEAD" : await emptyTreeHash(exec, gitArgs);
+    const staged = await exec("git", gitArgs(["diff", "--cached", cmp]));
+    if (staged.stdout.trim()) parts.push(staged.stdout.replace(/\n$/, ""));
+    title = `Staged changes on ${branchName}`;
+  } else if (diffType === "unstaged") {
+    const unstaged = await exec("git", gitArgs(["diff"]));
+    if (unstaged.stdout.trim()) parts.push(unstaged.stdout.replace(/\n$/, ""));
+    await collectUntracked(exec, gitArgs, parts);
+    title = `Unstaged changes on ${branchName}`;
+  } else if (diffType === "last-commit") {
+    if (!committed) {
+      throw new Error("No commits yet — nothing to show for the last commit.");
+    }
+    const hasParent = await exec("git", gitArgs(["rev-parse", "--verify", "--quiet", "HEAD~1"]));
+    const range = hasParent.code === 0 ? "HEAD~1" : await emptyTreeHash(exec, gitArgs);
+    const last = await exec("git", gitArgs(["diff", range, "HEAD"]));
+    if (last.stdout.trim()) parts.push(last.stdout.replace(/\n$/, ""));
+    title = `Last commit on ${branchName}`;
+  } else if (diffType === "branch") {
+    if (!committed) {
+      throw new Error("No commits yet — nothing to compare against a base branch.");
+    }
+    const base = options.base?.trim() || (await resolveDefaultBranch(exec, gitArgs));
+    if (!base) {
+      throw new Error(
+        "Could not determine a base branch. Pass --base <branch|commit> to compare against.",
+      );
+    }
+    const verify = await exec("git", gitArgs(["rev-parse", "--verify", "--quiet", base]));
+    if (verify.code !== 0 || !verify.stdout.trim()) {
+      throw new Error(`Base ref "${base}" not found.`);
+    }
+    // Three-dot: diff from the merge-base of <base> and HEAD, i.e. this branch's work.
+    const d = await exec("git", gitArgs(["diff", `${base}...HEAD`]));
+    if (d.stdout.trim()) parts.push(d.stdout.replace(/\n$/, ""));
+    title = `${branchName} vs ${base}`;
+  } else {
+    // uncommitted (default)
+    if (committed) {
+      const tracked = await exec("git", gitArgs(["diff", "HEAD"]));
+      if (tracked.stdout.trim()) parts.push(tracked.stdout.replace(/\n$/, ""));
+    } else {
+      const tree = await emptyTreeHash(exec, gitArgs);
+      if (tree) {
+        const tracked = await exec("git", gitArgs(["diff", tree]));
+        if (tracked.stdout.trim()) parts.push(tracked.stdout.replace(/\n$/, ""));
+      }
+    }
+    await collectUntracked(exec, gitArgs, parts);
+    title = `Uncommitted changes on ${branchName}`;
+  }
 
   return {
     kind: "local",
-    title: `Uncommitted changes on ${branchName}`,
+    title,
     diffText: parts.join("\n"),
   };
 }
