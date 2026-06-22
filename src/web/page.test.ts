@@ -18,6 +18,7 @@ interface PageHarness {
   toggleViewedIdx(i: number): void;
   toggleHideViewed(): void;
   setViewMode(m: string): void;
+  setImgModeIdx(i: number, m: string): void;
   expandGap(row: { dataset: Record<string, string> }): Promise<void>;
   toggleWhitespace(): Promise<void>;
   setPrScope(scope: string): Promise<void>;
@@ -126,6 +127,7 @@ function loadPage(fetchImpl?: (url: string, opts?: { body?: string }) => Promise
   const expose =
     ";globalThis.__h = { setData(d){DATA=d}, render, toggleViewedIdx, toggleHideViewed," +
     " expandGap, toggleWhitespace, setViewMode, setPrScope, switchPr, stageFileIdx, stageFile, canStage, stagedFiles, comments," +
+    " setImgModeIdx," +
     " openEditor, uploadImageFile, removeEditImage, save, editComment," +
     " onSummaryInput, saveDraftNow: saveDraft, restoreDraft, clearDrafts, summary(){return window.__summary}, app(){return document.getElementById('app').innerHTML}," +
     " editing(){return window.__editing}, ld(){return window.__ld}, resolveAnchor: resolveAnchorJS };";
@@ -259,6 +261,89 @@ test("behavior: a comment on a line revealed by expansion re-anchors correctly",
   const out = h.app();
   assert.match(out, /note here/); // now rendered inline at the revealed line
   assert.match(out, /class="line ctx in-comment expanded"/); // covered marker on the anchored row
+});
+
+test("renders the image-diff component (modes + endpoint) in the page JS", () => {
+  const html = renderPage("abc123");
+  assert.match(html, /function buildImageDiff\(f, i\)/);
+  assert.match(html, /function imgSliderDown\(e\)/);
+  assert.match(html, /function imgSetOpacity\(input\)/);
+  assert.match(html, /\/api\/file-image\?path=/);
+  assert.match(html, /Side by side/);
+  assert.match(html, /Slider/);
+  assert.match(html, /Overlay/);
+});
+
+test("behavior: a modified binary image renders the side-by-side viewer when fileImage is available", () => {
+  const h = loadPage();
+  h.setData({
+    source: { title: "t", url: null, kind: "local" },
+    files: [{ path: "logo.png", oldPath: "logo.png", newPath: "logo.png", status: "modified", binary: true, hunks: [] }],
+    capabilities: { rediff: true, fileImage: true },
+    gitContext: null,
+  });
+  h.render();
+  const out = h.app();
+  assert.match(out, /class="imgdiff"/);
+  assert.match(out, /imgdiff-side/);
+  assert.match(out, /\/api\/file-image\?path=logo\.png&amp;side=old&amp;t=tok/);
+  assert.match(out, /\/api\/file-image\?path=logo\.png&amp;side=new&amp;t=tok/);
+  // The plain "binary file" fallback is not used for images.
+  assert.doesNotMatch(out, /no line-level diff/);
+});
+
+test("behavior: switching to slider / overlay modes re-renders the matching viewer", () => {
+  const h = loadPage();
+  h.setData({
+    source: { title: "t", url: null, kind: "local" },
+    files: [{ path: "logo.png", oldPath: "logo.png", newPath: "logo.png", status: "modified", binary: true, hunks: [] }],
+    capabilities: { rediff: true, fileImage: true },
+    gitContext: null,
+  });
+  h.render();
+  h.setImgModeIdx(0, "slider");
+  let out = h.app();
+  assert.match(out, /class="imgslider"/);
+  assert.match(out, /imgslider-handle/);
+  assert.match(out, /onmousedown="imgSliderDown\(event\)"/);
+
+  h.setImgModeIdx(0, "overlay");
+  out = h.app();
+  assert.match(out, /class="imgoverlay"/);
+  assert.match(out, /imgoverlay-top/);
+  assert.match(out, /type="range"/);
+});
+
+test("behavior: an added image shows only the new side; a deleted image only the old", () => {
+  const h = loadPage();
+  h.setData({
+    source: { title: "t", url: null, kind: "local" },
+    files: [
+      { path: "added.png", oldPath: "added.png", newPath: "added.png", status: "added", binary: true, hunks: [] },
+      { path: "gone.png", oldPath: "gone.png", newPath: "gone.png", status: "deleted", binary: true, hunks: [] },
+    ],
+    capabilities: { rediff: true, fileImage: true },
+    gitContext: null,
+  });
+  h.render();
+  const out = h.app();
+  assert.match(out, /imgdiff-single/);
+  assert.match(out, /side=new&amp;t=tok"[^>]*alt="added\.png"/);
+  assert.match(out, /side=old&amp;t=tok"[^>]*alt="gone\.png"/);
+});
+
+test("behavior: binary image falls back to the plain message when fileImage is unavailable", () => {
+  const h = loadPage();
+  h.setData({
+    source: { title: "t", url: null, kind: "github" },
+    files: [{ path: "logo.png", oldPath: "logo.png", newPath: "logo.png", status: "modified", binary: true, hunks: [] }],
+    capabilities: { rediff: false },
+    gitContext: null,
+  });
+  h.render();
+  const out = h.app();
+  assert.doesNotMatch(out, /imgdiff/);
+  assert.match(out, /binary file \(no line-level diff\)/);
 });
 
 test("renders an ignore-whitespace toggle wired to re-run the switch", () => {

@@ -139,6 +139,45 @@ export function renderPage(token: string): string {
     border: 1px solid var(--border); color: var(--muted); }
   .binary { padding: 12px; color: var(--muted); }
   .collapsed { padding: 12px; color: var(--muted); font-size: 12px; }
+  .imgdiff { padding: 12px; }
+  .imgdiff-toolbar { display: flex; align-items: center; gap: 14px; margin-bottom: 10px; flex-wrap: wrap; }
+  .imgdiff figcaption { font-size: 10px; color: var(--muted); margin-bottom: 4px;
+    text-transform: uppercase; letter-spacing: .04em; }
+  .imgcheck { background-color: #161d27;
+    background-image: linear-gradient(45deg,#222c3a 25%,transparent 25%),
+      linear-gradient(-45deg,#222c3a 25%,transparent 25%),
+      linear-gradient(45deg,transparent 75%,#222c3a 75%),
+      linear-gradient(-45deg,transparent 75%,#222c3a 75%);
+    background-size: 16px 16px; background-position: 0 0,0 8px,8px -8px,-8px 0; }
+  .imgdiff img { max-width: 100%; height: auto; display: block;
+    border: 1px solid var(--border); border-radius: 4px; }
+  .imgdiff-side { display: flex; gap: 16px; flex-wrap: wrap; align-items: flex-start; }
+  .imgdiff-side figure { margin: 0; flex: 1 1 280px; min-width: 0; }
+  .imgdiff-single figure { margin: 0; max-width: 560px; }
+  .imgslider { --pos: 50%; position: relative; max-width: 640px;
+    user-select: none; touch-action: none; cursor: ew-resize; }
+  .imgslider img { width: 100%; }
+  .imgslider-old { display: block; position: relative; }
+  .imgslider-new { position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+    object-fit: contain; object-position: top left;
+    clip-path: inset(0 calc(100% - var(--pos)) 0 0); }
+  .imgslider-handle { position: absolute; top: 0; bottom: 0; left: var(--pos);
+    width: 0; border-left: 2px solid var(--accent); transform: translateX(-1px);
+    pointer-events: none; }
+  .imgslider-handle::after { content: ""; position: absolute; top: 50%; left: 0;
+    width: 22px; height: 22px; transform: translate(-50%,-50%); border-radius: 999px;
+    background: var(--accent); border: 2px solid #0d1117; box-shadow: 0 0 0 1px var(--border); }
+  .imgslider-lab { position: absolute; top: 6px; font-size: 10px; padding: 1px 6px;
+    border-radius: 4px; background: rgba(0,0,0,.6); color: #fff;
+    text-transform: uppercase; letter-spacing: .04em; pointer-events: none; }
+  .imgslider-lab.lab-new { left: 6px; } .imgslider-lab.lab-old { right: 6px; }
+  .imgoverlay { position: relative; max-width: 640px; }
+  .imgoverlay img { width: 100%; }
+  .imgoverlay-top { position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+    object-fit: contain; object-position: top left; }
+  .imgoverlay-ctl { display: flex; align-items: center; gap: 8px; margin-top: 8px;
+    font-size: 11px; color: var(--muted); }
+  .imgoverlay-ctl input[type=range] { flex: 1; max-width: 260px; }
   tr.expand td { background: #0f1722; color: var(--accent); padding: 3px 10px; cursor: pointer;
     font-family: ui-monospace, monospace; font-size: 12px; text-align: center; user-select: none; }
   tr.expand:hover td { background: #13202f; }
@@ -542,6 +581,89 @@ function resolveAnchorJS(lines){
 }
 function lineSideAndNo(l){ return l.kind==="del" ? {side:"old", line:l.oldLine||0} : {side:"new", line:l.newLine||0}; }
 function counts(file){ let a=0,d=0; for(const h of file.hunks) for(const l of h.lines){ if(l.kind==="add")a++; else if(l.kind==="del")d++; } return {a,d}; }
+
+// ---- image diffing (binary image files) ----
+const IMG_EXT = ["png","jpg","jpeg","gif","webp","bmp","ico","tiff","tif","avif"];
+function isImageFile(f){
+  const p = String(f.newPath||f.path||f.oldPath||"").toLowerCase();
+  const dot = p.lastIndexOf("."); if(dot<0) return false;
+  return IMG_EXT.indexOf(p.slice(dot+1))>=0;
+}
+function canImageDiff(){ return !!(DATA && DATA.capabilities && DATA.capabilities.fileImage); }
+const imgModes = new Map();   // file path -> "side" | "slider" | "overlay"
+const imgOpacity = new Map(); // file path -> 0..100 (overlay top opacity)
+function imgMode(p){ return imgModes.get(p) || "side"; }
+function setImgModeIdx(i, m){ const f = DATA && DATA.files[i]; if(f){ imgModes.set(f.path, m); render(); } }
+function imgUrl(path, side){
+  return "/api/file-image?path="+encodeURIComponent(path)+"&side="+side+"&t="+encodeURIComponent(TOKEN);
+}
+function imgModeBtns(i, mode){
+  const b = (m, lbl) => '<button class="'+(mode===m?'active':'')+'" onclick="setImgModeIdx('+i+',\\''+m+'\\')">'+lbl+'</button>';
+  return '<span class="viewmode" title="Image diff mode">'+b("side","Side by side")+b("slider","Slider")+b("overlay","Overlay")+'</span>';
+}
+function buildImageDiff(f, i){
+  const hasOld = f.status!=="added";
+  const hasNew = f.status!=="deleted";
+  const oldSrc = imgUrl(f.oldPath||f.path, "old");
+  const newSrc = imgUrl(f.newPath||f.path, "new");
+  if(!hasOld || !hasNew){
+    const src = hasNew ? newSrc : oldSrc;
+    const lbl = hasNew ? "added" : "deleted";
+    return '<div class="imgdiff"><div class="imgdiff-single"><figure><figcaption>'+lbl+'</figcaption>'
+      + '<img class="imgcheck" src="'+esc(src)+'" alt="'+esc(f.path)+'"></figure></div></div>';
+  }
+  const mode = imgMode(f.path);
+  let body = "";
+  if(mode==="slider"){
+    body = '<div class="imgslider" style="--pos:50%" onmousedown="imgSliderDown(event)" ontouchstart="imgSliderDown(event)">'
+      + '<img class="imgslider-old imgcheck" src="'+esc(oldSrc)+'" alt="old" draggable="false">'
+      + '<img class="imgslider-new imgcheck" src="'+esc(newSrc)+'" alt="new" draggable="false">'
+      + '<span class="imgslider-lab lab-new">new</span><span class="imgslider-lab lab-old">old</span>'
+      + '<div class="imgslider-handle"></div></div>';
+  } else if(mode==="overlay"){
+    const op = imgOpacity.has(f.path) ? imgOpacity.get(f.path) : 50;
+    body = '<div class="imgoverlay" data-file="'+esc(f.path)+'">'
+      + '<img class="imgcheck" src="'+esc(oldSrc)+'" alt="old" draggable="false">'
+      + '<img class="imgoverlay-top imgcheck" src="'+esc(newSrc)+'" alt="new" draggable="false" style="opacity:'+(op/100)+'">'
+      + '</div>'
+      + '<div class="imgoverlay-ctl">old<input type="range" min="0" max="100" value="'+op+'" '
+      + 'oninput="imgSetOpacity(this)">new</div>';
+  } else {
+    body = '<div class="imgdiff-side">'
+      + '<figure><figcaption>old</figcaption><img class="imgcheck" src="'+esc(oldSrc)+'" alt="old"></figure>'
+      + '<figure><figcaption>new</figcaption><img class="imgcheck" src="'+esc(newSrc)+'" alt="new"></figure></div>';
+  }
+  return '<div class="imgdiff"><div class="imgdiff-toolbar">'+imgModeBtns(i, mode)+'</div>'+body+'</div>';
+}
+function imgSliderDown(e){
+  const wrap = e.target.closest(".imgslider"); if(!wrap) return;
+  e.preventDefault();
+  const apply = (ev) => {
+    const r = wrap.getBoundingClientRect();
+    const cx = (ev.touches && ev.touches.length) ? ev.touches[0].clientX : ev.clientX;
+    let pos = (cx - r.left) / r.width * 100;
+    pos = Math.max(0, Math.min(100, pos));
+    wrap.style.setProperty("--pos", pos+"%");
+  };
+  const up = () => {
+    document.removeEventListener("mousemove", apply);
+    document.removeEventListener("mouseup", up);
+    document.removeEventListener("touchmove", apply);
+    document.removeEventListener("touchend", up);
+  };
+  document.addEventListener("mousemove", apply);
+  document.addEventListener("mouseup", up);
+  document.addEventListener("touchmove", apply, { passive: false });
+  document.addEventListener("touchend", up);
+  apply(e);
+}
+function imgSetOpacity(input){
+  const wrap = input.closest(".imgdiff") || input.parentElement;
+  const box = wrap.querySelector(".imgoverlay");
+  const top = box && box.querySelector(".imgoverlay-top");
+  if(top) top.style.opacity = (input.value/100);
+  if(box && box.dataset.file) imgOpacity.set(box.dataset.file, +input.value);
+}
 function cid(s){ return btoa(unescape(encodeURIComponent(s))).replace(/[^a-zA-Z0-9]/g,""); }
 function labelFor(c){
   if(c.fileLevel) return "file note";
@@ -658,7 +780,10 @@ function render(){
 
     // Toggling viewed collapses the file body (matches plannotator).
     if(isViewed){ main += '<div class="collapsed">viewed — collapsed</div></div>'; return; }
-    if(f.binary){ main += '<div class="binary">binary file (no line-level diff)</div></div>'; return; }
+    if(f.binary){
+      if(isImageFile(f) && canImageDiff()){ main += buildImageDiff(f, i) + '</div>'; return; }
+      main += '<div class="binary">binary file (no line-level diff)</div></div>'; return;
+    }
 
     main += buildFileTable(f) + '</div>';
   });

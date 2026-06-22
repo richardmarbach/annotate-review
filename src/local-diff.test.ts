@@ -7,8 +7,11 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import {
   gatherLocalDiff,
+  isImagePath,
   listGitCommitsAndBranches,
+  mimeForImagePath,
   readFileContent,
+  readFileImage,
   type Exec,
 } from "./sources.ts";
 import { parseUnifiedDiff } from "./diff.ts";
@@ -179,6 +182,69 @@ test("readFileContent reads new (worktree) and old (HEAD) sides", async () => {
 
     const oldSide = await readFileContent(exec, dir, opts, "a.txt", "old");
     assert.equal(oldSide.content, "one\ntwo\n"); // HEAD version
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("mimeForImagePath / isImagePath classify by extension", () => {
+  assert.equal(mimeForImagePath("a/b/logo.png"), "image/png");
+  assert.equal(mimeForImagePath("HERO.JPG"), "image/jpeg");
+  assert.equal(mimeForImagePath("anim.gif"), "image/gif");
+  assert.equal(mimeForImagePath("notes.txt"), null);
+  assert.equal(mimeForImagePath("noext"), null);
+  assert.equal(isImagePath("x.webp"), true);
+  assert.equal(isImagePath("x.md"), false);
+});
+
+test("readFileImage reads new (worktree) and old (HEAD) bytes for a modified image", async () => {
+  const dir = await makeRepo();
+  try {
+    const oldBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02, 0x00]);
+    const newBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0xff, 0xfe, 0x00, 0x10, 0x20]);
+    writeFileSync(join(dir, "logo.png"), oldBytes);
+    await git(dir, "add", "logo.png");
+    await git(dir, "commit", "-qm", "init");
+    writeFileSync(join(dir, "logo.png"), newBytes); // working-tree change
+
+    const opts = { diffType: "uncommitted" as const };
+    const newSide = await readFileImage(dir, opts, "logo.png", "new");
+    assert.equal(newSide.mime, "image/png");
+    assert.ok(newSide.data && newSide.data.equals(newBytes));
+
+    const oldSide = await readFileImage(dir, opts, "logo.png", "old");
+    assert.equal(oldSide.mime, "image/png");
+    assert.ok(oldSide.data && oldSide.data.equals(oldBytes)); // HEAD version, bytes intact
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("readFileImage returns null data for an absent side (added / deleted)", async () => {
+  const dir = await makeRepo();
+  try {
+    writeFileSync(join(dir, "a.txt"), "seed\n");
+    await git(dir, "add", "a.txt");
+    await git(dir, "commit", "-qm", "init");
+    // A brand-new (untracked) image: present on the new side, absent on old.
+    writeFileSync(join(dir, "new.gif"), Buffer.from([0x47, 0x49, 0x46, 0x38, 0x00]));
+
+    const opts = { diffType: "uncommitted" as const };
+    const newSide = await readFileImage(dir, opts, "new.gif", "new");
+    assert.ok(newSide.data && newSide.data.length === 5);
+    const oldSide = await readFileImage(dir, opts, "new.gif", "old");
+    assert.equal(oldSide.data, null); // not in HEAD
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("readFileImage rejects paths escaping the repository root", async () => {
+  const dir = await makeRepo();
+  try {
+    const opts = { diffType: "uncommitted" as const };
+    await assert.rejects(() => readFileImage(dir, opts, "../escape.png", "new"), /escapes the repository/);
+    await assert.rejects(() => readFileImage(dir, opts, "/etc/evil.png", "old"), /escapes the repository/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

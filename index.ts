@@ -19,6 +19,7 @@ import {
   parseTarget,
   prHasLocalCheckout,
   readFileContent,
+  readFileImage,
   resolvePrSwitchTarget,
   stageFile,
 } from "./src/sources.ts";
@@ -618,6 +619,10 @@ export default function (pi: ExtensionAPI) {
         fileContent:
           target.kind === "local"
             ? (opts, p, side) => readFileContent(exec, ctx.cwd, opts, p, side)
+            : undefined,
+        fileImage:
+          target.kind === "local"
+            ? (opts, p, side) => readFileImage(ctx.cwd, opts, p, side)
             : undefined,
         stage:
           target.kind === "local"

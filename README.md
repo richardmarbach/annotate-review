@@ -93,6 +93,24 @@ cycle a comment's label, `Ctrl+G` to switch between the comment body and its
 suggestion while editing, `Ctrl+L` to set the label while editing, and `a` to
 approve.
 
+## Image diffing
+
+In the browser UI (`--web`), changed **image files** (`.png`, `.jpg`/`.jpeg`,
+`.gif`, `.webp`, `.bmp`, `.ico`, `.tiff`, `.avif`) render a visual diff instead
+of the plain "binary file" placeholder. Each image file offers three view modes:
+
+- **Side by side** — the old and new images next to each other.
+- **Slider** — the two images stacked, with a draggable divider you sweep left/
+  right to reveal old vs new (a before/after wipe).
+- **Overlay** — the new image laid over the old with an opacity slider (onion
+  skinning), for spotting pixel-level shifts.
+
+Added images show only the new version; deleted images show only the old. A
+checkerboard backdrop makes transparency visible. Image diffing is available for
+**local git** reviews (the old/new bytes are read straight from the working tree
+and git, served over the same token-guarded localhost endpoint); PR/MR sources
+fall back to the plain binary placeholder.
+
 ## Annotate HTML artifacts
 
 `/annotate-review --render-html <file-or-url>` renders an HTML artifact in your
@@ -190,7 +208,8 @@ annotation modes (`127.0.0.1` bind, random port, one-time token,
    - *browser* (`--web`) — a local-only review surface (bound to `127.0.0.1` on
      a random port, guarded by a one-time token) opens in your browser with a
      file sidebar, line numbers, click-to-comment, drag/shift-click to comment
-     on a section, file notes, and an overall summary. The terminal shows a waiting indicator (press `esc` to cancel)
+     on a section, file notes, [image diffing](#image-diffing) for changed
+     images, and an overall summary. The terminal shows a waiting indicator (press `esc` to cancel)
      until you submit in the browser. No external services, no bundled web
      assets — the page is served straight from the extension. The browser tab
      closes automatically when the review is submitted or cancelled (from the

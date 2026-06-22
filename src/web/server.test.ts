@@ -11,6 +11,7 @@ import {
   gatherLocalDiff,
   listGitCommitsAndBranches,
   readFileContent,
+  readFileImage,
   stageFile,
   type Exec,
 } from "../sources.ts";
@@ -41,6 +42,7 @@ async function makeLocalProvider(dir: string): Promise<DiffProvider> {
     },
     gitInfo: () => listGitCommitsAndBranches(realExec, dir),
     fileContent: (opts, p, side) => readFileContent(realExec, dir, opts, p, side),
+    fileImage: (opts, p, side) => readFileImage(dir, opts, p, side),
     stage: (p, staged) => stageFile(realExec, dir, p, staged),
   };
 }
@@ -917,6 +919,79 @@ test("file-content rejects path traversal (400) and binary files (415)", async (
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("file-image serves raw old/new bytes for a modified image and 404 for an absent side", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ar-srv-"));
+  try {
+    await rgit(dir, "init", "-q", "-b", "main");
+    await rgit(dir, "config", "user.email", "t@t.test");
+    await rgit(dir, "config", "user.name", "Test");
+    const oldBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x0a, 0x1b]);
+    const newBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0xff, 0x00, 0x42, 0x7e]);
+    writeFileSync(join(dir, "logo.png"), oldBytes);
+    await rgit(dir, "add", "logo.png");
+    await rgit(dir, "commit", "-qm", "init");
+    writeFileSync(join(dir, "logo.png"), newBytes);
+    // An untracked image: present on new side, absent on old.
+    writeFileSync(join(dir, "added.gif"), Buffer.from([0x47, 0x49, 0x46, 0x38]));
+
+    const server = await startReviewServer(await makeLocalProvider(dir));
+    const token = tokenFromUrl(server.url);
+    const origin = `http://127.0.0.1:${server.port}`;
+    try {
+      const review = (await (
+        await fetch(`${origin}/api/review`, { headers: { "x-review-token": token } })
+      ).json()) as { capabilities: { fileImage: boolean } };
+      assert.equal(review.capabilities.fileImage, true);
+
+      const newRes = await fetch(`${origin}/api/file-image?path=logo.png&side=new&t=${token}`);
+      assert.equal(newRes.status, 200);
+      assert.equal(newRes.headers.get("content-type"), "image/png");
+      const newBuf = Buffer.from(await newRes.arrayBuffer());
+      assert.ok(newBuf.equals(newBytes));
+
+      const oldRes = await fetch(`${origin}/api/file-image?path=logo.png&side=old&t=${token}`);
+      assert.equal(oldRes.status, 200);
+      const oldBuf = Buffer.from(await oldRes.arrayBuffer());
+      assert.ok(oldBuf.equals(oldBytes));
+
+      const missing = await fetch(`${origin}/api/file-image?path=added.gif&side=old&t=${token}`);
+      assert.equal(missing.status, 404);
+
+      const trav = await fetch(
+        `${origin}/api/file-image?path=${encodeURIComponent("../escape.png")}&side=new&t=${token}`,
+      );
+      assert.equal(trav.status, 400);
+    } finally {
+      server.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("file-image requires the review token", async () => {
+  const server = await startReviewServer(makeProvider());
+  const origin = `http://127.0.0.1:${server.port}`;
+  try {
+    const res = await fetch(`${origin}/api/file-image?path=logo.png&side=new`);
+    assert.equal(res.status, 403);
+  } finally {
+    server.close();
+  }
+});
+
+test("file-image returns 409 for PR/MR sources (no fileImage hook)", async () => {
+  const server = await startReviewServer(makeProvider());
+  const token = tokenFromUrl(server.url);
+  const origin = `http://127.0.0.1:${server.port}`;
+  try {
+    const res = await fetch(`${origin}/api/file-image?path=logo.png&side=new&t=${token}`);
+    assert.equal(res.status, 409);
+  } finally {
+    server.close();
   }
 });
 

@@ -1,5 +1,7 @@
+import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { isAbsolute, relative, resolve, sep } from "node:path";
+import { promisify } from "node:util";
 import { gitlabChangesToUnifiedDiff, type GitLabChange } from "./diff.ts";
 import type {
   LocalDiffType,
@@ -544,6 +546,88 @@ export async function readFileContent(
   if (r.code !== 0) return { content: null, binary: false };
   if (r.stdout.includes("\u0000")) return { content: null, binary: true };
   return { content: r.stdout, binary: false };
+}
+
+const IMAGE_MIME: Record<string, string> = {
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  gif: "image/gif",
+  webp: "image/webp",
+  svg: "image/svg+xml",
+  bmp: "image/bmp",
+  ico: "image/x-icon",
+  tiff: "image/tiff",
+  tif: "image/tiff",
+  avif: "image/avif",
+};
+
+/** Whether a path looks like an image we can render in the diff viewer. */
+export function isImagePath(filePath: string): boolean {
+  return mimeForImagePath(filePath) !== null;
+}
+
+/** MIME type for an image path, or null when the extension is not an image. */
+export function mimeForImagePath(filePath: string): string | null {
+  const lastDot = filePath.lastIndexOf(".");
+  if (lastDot === -1) return null;
+  const ext = filePath.slice(lastDot + 1).toLowerCase();
+  return IMAGE_MIME[ext] ?? null;
+}
+
+export interface FileImageResult {
+  /** Raw image bytes, or null when the file is absent at this ref. */
+  data: Buffer | null;
+  /** MIME type derived from the file extension. */
+  mime: string;
+}
+
+const pexecFile = promisify(execFile);
+
+/**
+ * Read the raw bytes of one side of an image file, resolving the correct ref
+ * from the active diff type/base (mirrors {@link readFileContent} but returns
+ * binary `Buffer`s instead of decoded text). `new` reads the working tree (or
+ * index/ref for committed types); `old` reads the prior ref via `git show`.
+ * Returns `{ data: null }` when the file is absent at that ref (added/deleted
+ * side). Reads are constrained to inside `cwd`.
+ */
+export async function readFileImage(
+  cwd: string,
+  opts: LocalDiffOptions,
+  filePath: string,
+  side: "old" | "new",
+): Promise<FileImageResult> {
+  const diffType: LocalDiffType = opts.diffType ?? "uncommitted";
+  const mime = mimeForImagePath(filePath) ?? "application/octet-stream";
+  const abs = isAbsolute(filePath) ? filePath : resolve(cwd, filePath);
+  const rel = relative(cwd, abs);
+  if (!rel || rel.startsWith("..") || isAbsolute(rel)) {
+    throw new Error("Path escapes the repository root.");
+  }
+
+  const spec = readSpecFor(diffType, side, opts.base);
+
+  if (spec.kind === "worktree") {
+    try {
+      return { data: await readFile(abs), mime };
+    } catch {
+      return { data: null, mime };
+    }
+  }
+
+  const gitPath = rel.split(sep).join("/");
+  const target = spec.kind === "index" ? `:${gitPath}` : `${spec.ref}:${gitPath}`;
+  try {
+    const r = await pexecFile(
+      "git",
+      ["-C", cwd, "-c", "core.quotePath=false", "show", target],
+      { encoding: "buffer", maxBuffer: 64 * 1024 * 1024 },
+    );
+    return { data: r.stdout, mime };
+  } catch {
+    return { data: null, mime };
+  }
 }
 
 /**

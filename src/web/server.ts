@@ -4,7 +4,7 @@ import { createServer, type Server } from "node:http";
 import { renderPage } from "./page.ts";
 import { contentHash, deleteDraft, loadDraft, saveDraft } from "./draft.ts";
 import { mimeForPath, saveUpload, validateImagePath, validateUploadExtension } from "./image.ts";
-import type { Exec, FileContentResult, GitCommitsInfo, LocalDiffOptions, PrListItem } from "../sources.ts";
+import type { Exec, FileContentResult, FileImageResult, GitCommitsInfo, LocalDiffOptions, PrListItem } from "../sources.ts";
 import {
   COMMENT_LABELS,
   LOCAL_DIFF_TYPES,
@@ -44,6 +44,8 @@ export interface DiffProvider {
   gitInfo?(): Promise<GitCommitsInfo>;
   /** Full file text for a side, resolved against the given diff options. */
   fileContent?(opts: LocalDiffOptions, path: string, side: "old" | "new"): Promise<FileContentResult>;
+  /** Raw image bytes for a side (image diffing), resolved against the given diff options. */
+  fileImage?(opts: LocalDiffOptions, path: string, side: "old" | "new"): Promise<FileImageResult>;
   /** Stage (`git add`) or unstage (`git reset HEAD`) a single file (local repos only). */
   stage?(path: string, staged: boolean): Promise<void>;
   /** Diff-scope options for a stacked PR/MR (Layer / Full stack); absent otherwise. */
@@ -211,6 +213,7 @@ export function startReviewServer(
       rediff: canRediff,
       stage: typeof provider.stage === "function",
       prSwitch: typeof provider.prSwitch === "function",
+      fileImage: typeof provider.fileImage === "function",
     },
     gitContext: buildGitContext(),
     prScopeOptions: provider.prScopeOptions ?? null,
@@ -315,6 +318,38 @@ export function startReviewServer(
             return;
           }
           json(200, { path: p, side, content: res.content });
+        } catch (err) {
+          json(400, { error: err instanceof Error ? err.message : "read failed" });
+        }
+        return;
+      }
+      if (path === "/api/file-image" && req.method === "GET") {
+        const fi = provider.fileImage;
+        if (!fi) {
+          json(409, { error: "Image diffing is only available for local git reviews." });
+          return;
+        }
+        const p = url.searchParams.get("path");
+        if (!p) {
+          json(400, { error: "Missing path." });
+          return;
+        }
+        const side = url.searchParams.get("side") === "old" ? "old" : "new";
+        const opts: LocalDiffOptions = {
+          diffType: source.git?.diffType,
+          base: source.git?.base ?? undefined,
+        };
+        try {
+          const img = await fi(opts, p, side);
+          if (img.data === null) {
+            json(404, { error: "File not found at this revision." });
+            return;
+          }
+          res.writeHead(200, {
+            "content-type": img.mime,
+            "cache-control": "no-store",
+          });
+          res.end(img.data);
         } catch (err) {
           json(400, { error: err instanceof Error ? err.message : "read failed" });
         }
