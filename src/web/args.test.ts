@@ -1,11 +1,15 @@
 import assert from "node:assert/strict";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
-import { parseArgs } from "../../index.ts";
+import { classifyTarget, isMarkdownTarget, parseArgs } from "../../index.ts";
 
 test("defaults to non-web with empty rest", () => {
   assert.deepEqual(parseArgs(""), {
     web: false,
     renderHtml: false,
+    markdown: false,
     diffType: undefined,
     base: undefined,
     rest: "",
@@ -37,6 +41,24 @@ test("detects --render-html and keeps the file/url as rest", () => {
   const b = parseArgs("docs/x.html --render-html");
   assert.equal(b.renderHtml, true);
   assert.equal(b.rest, "docs/x.html");
+});
+
+test("detects --markdown and keeps the file/url as rest", () => {
+  const a = parseArgs("--markdown report.html");
+  assert.equal(a.markdown, true);
+  assert.equal(a.renderHtml, false);
+  assert.equal(a.rest, "report.html");
+  const b = parseArgs("docs/guide.html --markdown");
+  assert.equal(b.markdown, true);
+  assert.equal(b.rest, "docs/guide.html");
+  const c = parseArgs("https://example.com/page --markdown");
+  assert.equal(c.markdown, true);
+  assert.equal(c.rest, "https://example.com/page");
+});
+
+test("--markdown defaults to false when absent", () => {
+  assert.equal(parseArgs("report.html").markdown, false);
+  assert.equal(parseArgs("--render-html report.html").markdown, false);
 });
 
 test("parses --diff with a value and an equals form", () => {
@@ -73,4 +95,57 @@ test("keeps a PR url as rest alongside diff flags", () => {
   assert.equal(a.web, true);
   assert.equal(a.diffType, "staged");
   assert.equal(a.rest, "");
+});
+
+test("isMarkdownTarget matches .md/.mdx files and urls", () => {
+  assert.equal(isMarkdownTarget("notes.md"), true);
+  assert.equal(isMarkdownTarget("docs/guide.mdx"), true);
+  assert.equal(isMarkdownTarget("  README.md  "), true);
+  assert.equal(isMarkdownTarget("https://example.com/spec.md"), true);
+  assert.equal(isMarkdownTarget("https://example.com/spec.md?ref=main"), true);
+});
+
+test("isMarkdownTarget ignores non-markdown targets", () => {
+  assert.equal(isMarkdownTarget(""), false);
+  assert.equal(isMarkdownTarget("report.html"), false);
+  assert.equal(isMarkdownTarget("https://github.com/o/r/pull/1"), false);
+  assert.equal(isMarkdownTarget("src/index.ts"), false);
+});
+
+test("classifyTarget: --render-html wins over everything", async () => {
+  const c = await classifyTarget("docs/x.md", { renderHtml: true, markdown: false }, process.cwd());
+  assert.equal(c.mode, "html");
+});
+
+test("classifyTarget: a directory routes to folder", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "classify-"));
+  const c = await classifyTarget(dir, { renderHtml: false, markdown: false }, dir);
+  assert.equal(c.mode, "folder");
+  if (c.mode === "folder") assert.equal(c.target.kind, "folder");
+});
+
+test("classifyTarget: --markdown forces conversion for non-dir targets", async () => {
+  const c = await classifyTarget("docs/guide.html", { renderHtml: false, markdown: true }, process.cwd());
+  assert.equal(c.mode, "markdown");
+  if (c.mode === "markdown") assert.equal(c.convertHtml, true);
+});
+
+test("classifyTarget: a .md/.mdx target routes to markdown without conversion", async () => {
+  const c = await classifyTarget("notes.md", { renderHtml: false, markdown: false }, process.cwd());
+  assert.equal(c.mode, "markdown");
+  if (c.mode === "markdown") assert.equal(c.convertHtml, false);
+});
+
+test("classifyTarget: a markdown URL routes to markdown", async () => {
+  const c = await classifyTarget("https://example.com/spec.md", { renderHtml: false, markdown: false }, process.cwd());
+  assert.equal(c.mode, "markdown");
+});
+
+test("classifyTarget: everything else is diff review", async () => {
+  const a = await classifyTarget("", { renderHtml: false, markdown: false }, process.cwd());
+  assert.equal(a.mode, "diff");
+  const b = await classifyTarget("https://github.com/o/r/pull/1", { renderHtml: false, markdown: false }, process.cwd());
+  assert.equal(b.mode, "diff");
+  const c = await classifyTarget("report.html", { renderHtml: false, markdown: false }, process.cwd());
+  assert.equal(c.mode, "diff");
 });

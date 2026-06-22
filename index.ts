@@ -37,17 +37,63 @@ import {
 } from "./src/html/source.ts";
 import { startHtmlReviewServer } from "./src/html/server.ts";
 import type { HtmlReviewResult, HtmlSource } from "./src/html/types.ts";
+import { formatMarkdownFeedback } from "./src/markdown/feedback.ts";
+import { markdownSourceToHtmlSource } from "./src/markdown/render.ts";
+import {
+  gatherMarkdownFromFile,
+  gatherMarkdownFromUrl,
+  isMarkdownPath,
+  parseMarkdownTarget,
+} from "./src/markdown/source.ts";
+import type { MarkdownSource } from "./src/markdown/types.ts";
+import { formatFolderFeedback } from "./src/folder/feedback.ts";
+import {
+  buildFolderIndex,
+  type FolderTarget,
+  parseFolderTarget,
+} from "./src/folder/source.ts";
+import { startFolderReviewServer } from "./src/folder/server.ts";
+import type { FileIndex, FolderReviewResult } from "./src/folder/types.ts";
 import { openBrowser } from "./src/web/browser.ts";
 import { startReviewServer, type DiffProvider } from "./src/web/server.ts";
 
 interface ParsedArgs {
   web: boolean;
   renderHtml: boolean;
+  markdown: boolean;
   diffType?: LocalDiffType;
   base?: string;
   rest: string;
   error?: string;
 }
+
+interface AnnotateLoaderLabels {
+  opened: string;
+  notOpened: string;
+  status: string;
+  loaderText: string;
+}
+
+const HTML_LOADER_LABELS: AnnotateLoaderLabels = {
+  opened: "HTML artifact opened in your browser.",
+  notOpened: "Could not open a browser. Open this URL to annotate:",
+  status: "Annotating in browser…",
+  loaderText: "Artifact open in browser — submit there, or press esc to cancel",
+};
+
+const MARKDOWN_LOADER_LABELS: AnnotateLoaderLabels = {
+  opened: "Rendered markdown opened in your browser.",
+  notOpened: "Could not open a browser. Open this URL to annotate:",
+  status: "Annotating markdown in browser…",
+  loaderText: "Markdown open in browser — submit there, or press esc to cancel",
+};
+
+const FOLDER_LOADER_LABELS: AnnotateLoaderLabels = {
+  opened: "File browser opened in your browser.",
+  notOpened: "Could not open a browser. Open this URL to browse files:",
+  status: "Browsing files in browser…",
+  loaderText: "File browser open — pick a file and annotate, or press esc to finish",
+};
 
 const DIFF_ALIASES: Record<string, LocalDiffType> = {
   uncommitted: "uncommitted",
@@ -62,6 +108,7 @@ const DIFF_ALIASES: Record<string, LocalDiffType> = {
 export function parseArgs(raw: string): ParsedArgs {
   let web = false;
   let renderHtml = false;
+  let markdown = false;
   let diffType: LocalDiffType | undefined;
   let base: string | undefined;
   let error: string | undefined;
@@ -82,6 +129,7 @@ export function parseArgs(raw: string): ParsedArgs {
     if (token === "--web" || token === "-w") web = true;
     else if (token === "--tui") web = false;
     else if (token === "--render-html") renderHtml = true;
+    else if (token === "--markdown") markdown = true;
     else if (token.startsWith("--diff=")) setDiff(token.slice("--diff=".length));
     else if (token === "--diff") setDiff(tokens[++i] ?? "");
     else if (token.startsWith("--base=")) base = token.slice("--base=".length);
@@ -97,7 +145,65 @@ export function parseArgs(raw: string): ParsedArgs {
   // Supplying a base implies a branch comparison.
   if (base && !diffType) diffType = "branch";
 
-  return { web, renderHtml, diffType, base, rest: kept.join(" "), error };
+  return { web, renderHtml, markdown, diffType, base, rest: kept.join(" "), error };
+}
+
+/**
+ * True when the command argument names a markdown document (`.md`/`.mdx`),
+ * whether a local file or an http(s) URL. Such targets route to the markdown
+ * annotation flow instead of diff review. PR/MR URLs (which never end in
+ * `.md`/`.mdx`) are left for {@link parseTarget}.
+ */
+export function isMarkdownTarget(rest: string): boolean {
+  return isMarkdownPath(rest.trim());
+}
+
+/** Flags that influence how a target argument is classified. */
+export interface ClassifyFlags {
+  renderHtml: boolean;
+  markdown: boolean;
+}
+
+/**
+ * The single routing decision for a command argument. Every annotate/diff mode
+ * is selected here so target classification lives in exactly one place
+ * (DECISIONS §0.1 order): explicit `--render-html` → directory → `--markdown`
+ * → `.md`/`.mdx` target → otherwise diff review.
+ */
+export type TargetClass =
+  | { mode: "html" }
+  | { mode: "folder"; target: FolderTarget }
+  | { mode: "markdown"; convertHtml: boolean }
+  | { mode: "diff" };
+
+/**
+ * Classify a command argument into one routing decision, mirroring the
+ * DECISIONS §0.1 order. This is the one place target classification happens:
+ *
+ * 1. `--render-html` → raw HTML artifact annotation.
+ * 2. A directory target → folder file-browser flow.
+ * 3. `--markdown` → markdown annotation, forcing HTML→markdown conversion of
+ *    `.html`/URL inputs (the inverse of `--render-html`).
+ * 4. A `.md`/`.mdx` file or URL → markdown annotation.
+ * 5. Otherwise → diff review (local git, GitHub PR, GitLab MR).
+ */
+export async function classifyTarget(
+  rest: string,
+  flags: ClassifyFlags,
+  cwd: string,
+): Promise<TargetClass> {
+  if (flags.renderHtml) return { mode: "html" };
+
+  if (rest.trim()) {
+    const folderTarget = await parseFolderTarget(rest, cwd);
+    if (!("error" in folderTarget)) return { mode: "folder", target: folderTarget };
+  }
+
+  if (flags.markdown) return { mode: "markdown", convertHtml: true };
+
+  if (isMarkdownTarget(rest)) return { mode: "markdown", convertHtml: false };
+
+  return { mode: "diff" };
 }
 
 export default function (pi: ExtensionAPI) {
@@ -154,24 +260,25 @@ export default function (pi: ExtensionAPI) {
   async function runHtmlReview(
     ctx: ExtensionCommandContext,
     source: HtmlSource,
+    labels: AnnotateLoaderLabels = HTML_LOADER_LABELS,
   ): Promise<HtmlReviewResult | null> {
     const server = await startHtmlReviewServer(source, ctx.signal);
     try {
       const opened = await openBrowser(server.url, exec);
       ctx.ui.notify(
         opened
-          ? "HTML artifact opened in your browser."
-          : `Could not open a browser. Open this URL to annotate:\n${server.url}`,
+          ? labels.opened
+          : `${labels.notOpened}\n${server.url}`,
         "info",
       );
-      ctx.ui.setStatus("annotate-review", "Annotating in browser…");
+      ctx.ui.setStatus("annotate-review", labels.status);
 
       if (ctx.mode === "tui") {
         return await ctx.ui.custom((tui, theme, _kb, done) => {
           const loader = new BorderedLoader(
             tui,
             theme,
-            `Artifact open in browser — submit there, or press esc to cancel\n${server.url}`,
+            `${labels.loaderText}\n${server.url}`,
           );
           loader.onAbort = () => done(null);
           void server.result.then((r) => done(r));
@@ -239,19 +346,164 @@ export default function (pi: ExtensionAPI) {
     );
   }
 
+  async function runFolderReview(
+    ctx: ExtensionCommandContext,
+    index: FileIndex,
+    options: { convertHtml?: boolean },
+    labels: AnnotateLoaderLabels = FOLDER_LOADER_LABELS,
+  ): Promise<FolderReviewResult | null> {
+    const server = await startFolderReviewServer(index, ctx.cwd, options, ctx.signal);
+    try {
+      const opened = await openBrowser(server.url, exec);
+      ctx.ui.notify(
+        opened ? labels.opened : `${labels.notOpened}\n${server.url}`,
+        "info",
+      );
+      ctx.ui.setStatus("annotate-review", labels.status);
+
+      if (ctx.mode === "tui") {
+        return await ctx.ui.custom((tui, theme, _kb, done) => {
+          const loader = new BorderedLoader(
+            tui,
+            theme,
+            `${labels.loaderText}\n${server.url}`,
+          );
+          loader.onAbort = () => done(null);
+          void server.result.then((r) => done(r));
+          return loader;
+        });
+      }
+      return await server.result;
+    } finally {
+      ctx.ui.setStatus("annotate-review", undefined);
+      server.close();
+    }
+  }
+
+  async function runFolderAnnotation(
+    ctx: ExtensionCommandContext,
+    target: FolderTarget,
+    options: { convertHtml?: boolean } = {},
+  ): Promise<void> {
+    if (!ctx.hasUI) {
+      ctx.ui.notify(
+        "Folder browsing requires a UI surface to open the browser annotator.",
+        "error",
+      );
+      return;
+    }
+
+    const index = await buildFolderIndex(target.path, ctx.cwd);
+    if (index.entries.length === 0) {
+      ctx.ui.notify(
+        `No annotatable files (.md, .mdx, .html, .htm) found in ${target.path}.`,
+        "error",
+      );
+      return;
+    }
+
+    const result = await runFolderReview(ctx, index, options);
+    if (!result) {
+      ctx.ui.notify("Annotation cancelled — no feedback sent.", "info");
+      return;
+    }
+
+    const message = formatFolderFeedback(result);
+    if (!message) {
+      ctx.ui.notify("No annotations were added — nothing sent.", "info");
+      return;
+    }
+
+    pi.sendUserMessage(message);
+    const fileCount = result.files.filter((f) => f.result.comments.length || f.result.summary.trim()).length;
+    ctx.ui.notify(
+      `Sent folder annotations for ${fileCount} file${fileCount === 1 ? "" : "s"} to the agent.`,
+      "info",
+    );
+  }
+
+  async function runMarkdownAnnotation(
+    ctx: ExtensionCommandContext,
+    rest: string,
+    options: { convertHtml?: boolean } = {},
+  ): Promise<void> {
+    const target = parseMarkdownTarget(rest);
+    if ("error" in target) {
+      ctx.ui.notify(target.error, "error");
+      return;
+    }
+    if (!ctx.hasUI) {
+      ctx.ui.notify(
+        "Markdown annotation requires a UI surface to open the browser annotator.",
+        "error",
+      );
+      return;
+    }
+
+    let source: MarkdownSource;
+    try {
+      ctx.ui.setStatus("annotate-review", "Loading markdown…");
+      source =
+        target.kind === "file"
+          ? await gatherMarkdownFromFile(target, ctx.cwd, options)
+          : await gatherMarkdownFromUrl(target, ctx.signal, options);
+    } catch (err) {
+      ctx.ui.setStatus("annotate-review", undefined);
+      ctx.ui.notify(
+        `Failed to load markdown: ${err instanceof Error ? err.message : String(err)}`,
+        "error",
+      );
+      return;
+    }
+    ctx.ui.setStatus("annotate-review", undefined);
+
+    const result = await runHtmlReview(
+      ctx,
+      markdownSourceToHtmlSource(source),
+      MARKDOWN_LOADER_LABELS,
+    );
+    if (!result) {
+      ctx.ui.notify("Annotation cancelled — no feedback sent.", "info");
+      return;
+    }
+
+    const message = formatMarkdownFeedback(source, result);
+    if (!message) {
+      ctx.ui.notify("No annotations were added — nothing sent.", "info");
+      return;
+    }
+
+    pi.sendUserMessage(message);
+    const n = result.comments.length;
+    ctx.ui.notify(
+      `Sent markdown annotations (${n} element comment${n === 1 ? "" : "s"}) to the agent.`,
+      "info",
+    );
+  }
+
   pi.registerCommand("annotate-review", {
     description:
-      "Review local git changes (--diff uncommitted|staged|unstaged|last-commit|branch, --base <ref>), or a GitHub PR / GitLab MR URL, by annotating the diff and sending feedback to the agent (--web for the browser UI; --render-html <file|url> to annotate a rendered HTML artifact)",
+      "Review local git changes (--diff uncommitted|staged|unstaged|last-commit|branch, --base <ref>), or a GitHub PR / GitLab MR URL, by annotating the diff and sending feedback to the agent (--web for the browser UI; --render-html <file|url> to annotate a rendered HTML artifact; --markdown <file|url> to convert HTML to markdown and annotate that)",
     handler: async (args, ctx) => {
-      const { web, renderHtml, diffType, base, rest, error } = parseArgs(args ?? "");
+      const { web, renderHtml, markdown, diffType, base, rest, error } = parseArgs(args ?? "");
 
       if (error) {
         ctx.ui.notify(error, "error");
         return;
       }
 
-      if (renderHtml) {
+      // All annotate/diff routing is decided in one place (DECISIONS §0.1).
+      const cls = await classifyTarget(rest, { renderHtml, markdown }, ctx.cwd);
+      if (cls.mode === "html") {
         await runHtmlAnnotation(ctx, rest);
+        return;
+      }
+      if (cls.mode === "folder") {
+        await runFolderAnnotation(ctx, cls.target, { convertHtml: markdown });
+        return;
+      }
+      if (cls.mode === "markdown") {
+        await runMarkdownAnnotation(ctx, rest, cls.convertHtml ? { convertHtml: true } : {});
         return;
       }
 

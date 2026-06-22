@@ -96,3 +96,39 @@ test("cancel resolves the result with null", async () => {
     server.close();
   }
 });
+
+// Pins the security invariants (DECISIONS.md §0.3) that markdown (§1) and folder
+// (§2) modes inherit by reusing this server: loopback bind, random ephemeral
+// port, one-time token gate, and the script-disabling artifact CSP. A future
+// refactor must not silently weaken any of them.
+test("server enforces loopback bind, random port, token gate, and artifact CSP", async () => {
+  const server = await startHtmlReviewServer(source);
+  const token = new URL(server.url).searchParams.get("t")!;
+  const origin = `http://127.0.0.1:${server.port}`;
+  try {
+    // 1. Loopback bind + advertised on 127.0.0.1 only.
+    assert.match(server.url, /^http:\/\/127\.0\.0\.1:/);
+    // 2. Random ephemeral port (OS-assigned, never 0).
+    assert.ok(server.port > 0 && server.port < 65536);
+    // 3. One-time random token (32 hex chars from randomBytes(16)).
+    assert.match(token, /^[0-9a-f]{32}$/);
+
+    // 3b. Token gates every /api/* route.
+    for (const route of ["/api/review", "/api/status"]) {
+      const noToken = await fetch(`${origin}${route}`);
+      assert.equal(noToken.status, 403, `${route} must require the token`);
+      const wrongToken = await fetch(`${origin}${route}`, {
+        headers: { "x-review-token": "deadbeef" },
+      });
+      assert.equal(wrongToken.status, 403, `${route} must reject a wrong token`);
+    }
+
+    // 4. Artifact served with a script-disabling CSP (object-src locked too).
+    const art = await fetch(`${origin}/artifact`);
+    const csp = art.headers.get("content-security-policy") ?? "";
+    assert.match(csp, /script-src 'none'/);
+    assert.match(csp, /object-src 'none'/);
+  } finally {
+    server.close();
+  }
+});

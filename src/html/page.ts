@@ -1,3 +1,5 @@
+import { THEME_PALETTE } from "../annotate/theme.ts";
+
 export function renderHtmlAnnotatePage(token: string): string {
   // Safe to embed inside an inline <script>: escape `<` so a stray </script> can't break out.
   const tokenLiteral = JSON.stringify(token).replace(/</g, "\\u003c");
@@ -8,11 +10,7 @@ export function renderHtmlAnnotatePage(token: string): string {
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>annotate-html</title>
 <style>
-  :root {
-    --bg: #0d1117; --panel: #161b22; --panel2: #1c2330; --border: #30363d;
-    --text: #e6edf3; --muted: #8b949e; --accent: #58a6ff;
-    --warn: #d29922; --sel: rgba(88,166,255,.20); --shadow: rgba(0,0,0,.4);
-  }
+  ${THEME_PALETTE}
   * { box-sizing: border-box; }
   html, body { height: 100%; }
   body { margin: 0; background: var(--bg); color: var(--text);
@@ -76,6 +74,16 @@ const api = (path, opts={}) => fetch(path, {
   ...opts, headers: { "x-review-token": TOKEN, "content-type": "application/json", ...(opts.headers||{}) }
 });
 const esc = (s) => (s==null?"":String(s)).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+// Source badge: hostname for URLs, basename for files (matches plannotator DocBadges).
+function sourceLabel(s){
+  if(s.originKind === "url"){ try { return new URL(s.origin).hostname; } catch(e){ return s.origin; } }
+  return String(s.origin||"").split(/[\\/]/).pop() || s.origin;
+}
+function sourceBadge(s){
+  if(!s || !s.origin) return "";
+  const label = sourceLabel(s);
+  return '<span class="badge" title="'+esc(s.origin)+'">'+esc(truncate(label,60))+'</span>';
+}
 const truncate = (s, n) => { const t=(s||"").replace(/\\s+/g," ").trim(); return t.length>n ? t.slice(0,n-1)+"…" : t; };
 
 const comments = new Map(); // id -> {selector, tag, text, body}
@@ -182,10 +190,9 @@ function reveal(selector){
 async function load(){
   DATA = await (await api("/api/review")).json();
   const s = DATA.source;
-  const badge = s.originKind === "url" ? "URL" : "file";
   document.getElementById("app").innerHTML =
     '<header><span class="title" title="'+esc(s.origin)+'">'+esc(s.title)+'</span>'
-    + '<span class="badge" title="'+esc(s.origin)+'">'+esc(badge)+': '+esc(truncate(s.origin,60))+'</span>'
+    + sourceBadge(s)
     + '<span class="spacer"></span>'
     + '<span class="pill" id="count">0 comments</span>'
     + '<button class="ghost" onclick="cancel()">Cancel</button>'

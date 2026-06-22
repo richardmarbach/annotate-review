@@ -1,5 +1,5 @@
-import { randomBytes } from "node:crypto";
-import { createServer, type IncomingMessage, type Server } from "node:http";
+import { createServer, type Server } from "node:http";
+import { listenLoopback, makeReviewToken, readBody } from "../annotate/http.ts";
 import { renderHtmlAnnotatePage } from "./page.ts";
 import type { HtmlComment, HtmlReviewResult, HtmlSource } from "./types.ts";
 
@@ -9,24 +9,6 @@ export interface HtmlReviewServer {
   /** Resolves with the annotations when submitted, or null when cancelled/closed. */
   result: Promise<HtmlReviewResult | null>;
   close(): void;
-}
-
-function readBody(req: IncomingMessage): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const chunks: Buffer[] = [];
-    let size = 0;
-    req.on("data", (c: Buffer) => {
-      size += c.length;
-      if (size > 10 * 1024 * 1024) {
-        reject(new Error("payload too large"));
-        req.destroy();
-        return;
-      }
-      chunks.push(c);
-    });
-    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
-    req.on("error", reject);
-  });
 }
 
 export function sanitizeHtmlComments(input: unknown): HtmlComment[] {
@@ -56,7 +38,7 @@ export function startHtmlReviewServer(
   source: HtmlSource,
   signal?: AbortSignal,
 ): Promise<HtmlReviewServer> {
-  const token = randomBytes(16).toString("hex");
+  const token = makeReviewToken();
   let settled = false;
   let resolveResult!: (r: HtmlReviewResult | null) => void;
   const result = new Promise<HtmlReviewResult | null>((resolve) => {
@@ -146,20 +128,10 @@ export function startHtmlReviewServer(
     server.close();
   };
 
-  return new Promise<HtmlReviewServer>((resolve, reject) => {
-    server.on("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      const addr = server.address();
-      if (!addr || typeof addr === "string") {
-        reject(new Error("failed to bind html review server"));
-        return;
-      }
-      resolve({
-        url: `http://127.0.0.1:${addr.port}/?t=${token}`,
-        port: addr.port,
-        result,
-        close,
-      });
-    });
-  });
+  return listenLoopback(server, token, "html review server").then(({ url, port }) => ({
+    url,
+    port,
+    result,
+    close,
+  }));
 }

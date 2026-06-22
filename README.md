@@ -1,13 +1,15 @@
 # annotate-review
 
 A small, self-contained [pi](https://github.com/earendil-works/pi) extension for
-**code review** and **HTML artifact annotation**. Pull up a diff, annotate
-specific lines, and send your feedback straight to the agent. Review in the
-terminal (default) or in a browser (`--web`). Or render a local HTML file or URL
-and annotate the rendered elements directly.
+**code review**, **HTML artifact annotation**, **markdown annotation**, and
+**folder browsing**. Pull up a diff, annotate specific lines, and send your
+feedback straight to the agent. Review in the terminal (default) or in a browser
+(`--web`). Or render a local HTML file, a markdown document, or a URL and
+annotate the rendered elements directly — or point it at a directory to browse
+and annotate every markdown/HTML file one by one.
 
 Inspired by [plannotator](https://github.com/backnotprop/plannotator)'s code
-review and HTML annotation flows.
+review, HTML/markdown annotation, and folder browsing flows.
 
 ## Commands
 
@@ -25,6 +27,13 @@ review and HTML annotation flows.
 
 /annotate-review --render-html report.html          # Render & annotate a local HTML artifact
 /annotate-review --render-html https://example.com  # Fetch & annotate any web page
+
+/annotate-review notes.md                           # Render & annotate a markdown document
+/annotate-review docs/guide.mdx                      # ...`.mdx` works too
+/annotate-review --markdown docs/guide.html          # Convert HTML → markdown, then annotate
+/annotate-review --markdown https://example.com/page # Fetch a URL, convert to markdown, annotate
+
+/annotate-review ./docs/                             # Browse a folder & annotate files one by one
 ```
 
 Examples:
@@ -36,11 +45,17 @@ Examples:
 /annotate-review https://github.com/owner/repo/pull/42
 /annotate-review --web https://gitlab.com/group/project/-/merge_requests/7
 /annotate-review --render-html docs/preview.html
+/annotate-review CHANGELOG.md
+/annotate-review --markdown docs/api.html
+/annotate-review ./docs/
 ```
 
 Flags: `--web` / `-w` open the browser review surface; `--tui` forces the
 terminal UI (the default); `--render-html <file|url>` switches to HTML artifact
-annotation (always in the browser).
+annotation (always in the browser); `--markdown <file|url>` forces an `.html` /
+URL input to be converted to markdown before annotation (always in the browser).
+A `.md` / `.mdx` target is recognized automatically — no flag needed. A
+**directory** target opens the folder browser (always in the browser).
 
 ## Choosing what to review (local diffs)
 
@@ -100,6 +115,65 @@ browser and lets you annotate the **rendered output** element by element:
 
 This surface is browser-only — there is no terminal equivalent for rendered
 HTML.
+
+## Annotate markdown documents
+
+`/annotate-review <file.md>` renders a markdown document to HTML in your browser
+and lets you annotate the **rendered output** element by element — the same
+selector-anchored surface used for HTML artifacts:
+
+- A `.md` or `.mdx` target (local file or `http(s)` URL) is recognized
+  automatically and routed to the markdown flow. Local files must live inside
+  the current working directory.
+- The markdown is rendered with [`marked`](https://marked.js.org) (GFM on, so
+  tables, task lists, and fenced code blocks all work) into a dark-themed
+  document that matches the HTML surface. The rendered HTML is sanitized
+  (raw `<script>`/`<style>`/event handlers stripped) and served behind the same
+  `script-src 'none'` CSP + sandboxed iframe, so nothing in the document runs.
+- `--markdown <file|url>` forces an `.html`/`.htm` file or a URL to be converted
+  to clean markdown first (via Turndown) and then annotated — useful when you
+  want reader content instead of the raw page. A `.md`/`.mdx` URL that actually
+  serves rendered HTML (e.g. a hosted viewer) is detected and converted too.
+- A **source badge** in the header shows the filename (for files) or hostname
+  (for URLs); hover for the full origin.
+- **Hover** any element to highlight it, **click** to attach a comment, and use
+  the sidebar's overall-notes field, exactly as in HTML annotation. The submit
+  button reads **Send annotations**.
+- On submit, the agent receives a markdown message with your overall notes and
+  one entry per element comment (`<tag>`, selector, captured text, and your
+  comment).
+
+Like HTML annotation, this surface is browser-only and bound to `127.0.0.1` on a
+random port behind a one-time token; the tab closes when you submit or cancel.
+
+## Browse and annotate a folder
+
+`/annotate-review ./docs/` points the command at a **directory** and opens a
+browser file-browser: a collapsible, folder-grouped index of every annotatable
+file, so you can click through and annotate them one at a time.
+
+- Annotatable files are `.md`, `.mdx`, `.html`, and `.htm`. The directory is
+  walked recursively and the files are **grouped by their parent folder** (root
+  files first, then alphabetically), each with a file-count and a `md`/`html`
+  kind pill.
+- Noise / build directories are skipped: `node_modules`, `.git`, `_site`,
+  `public`, `.docusaurus`, `dist`, `build`, `.next`, `out`, plus any dotfile
+  directory. The folder must live inside the current working directory, and
+  every file is re-validated inside it before being served.
+- Click a file to render it (markdown → HTML, or raw HTML) and swap to the
+  annotation view on the **same** server and one-time token — no new tab or
+  port. Submit your annotations, then return to the browser to pick another
+  file; annotations accumulate across the session.
+- `--markdown` applies here too: `.html`/`.htm` files open as converted reader
+  markdown instead of the raw page.
+- The agent receives one message per annotated file, each prefixed with the
+  file's relative path so every comment is attributable to its source.
+- If the directory contains no annotatable files, the command says so and exits
+  without opening a browser.
+
+This surface is browser-only and shares the same security posture as the other
+annotation modes (`127.0.0.1` bind, random port, one-time token,
+`script-src 'none'` CSP + sandboxed iframe).
 
 ## What it does
 
@@ -213,6 +287,19 @@ properties, etc.).
 | `src/web/server.ts` | Local HTTP server (token-guarded) that serves the review and collects feedback |
 | `src/web/page.ts` | The single-page browser review UI (vanilla HTML/CSS/JS) |
 | `src/web/browser.ts` | Cross-platform "open URL in browser" helper |
+| `src/html/*.ts` | HTML artifact annotation: source fetch, render, server, page, feedback |
+| `src/markdown/source.ts` | Classifies a markdown target, reads files / fetches URLs (inside-`cwd`, SSRF-guarded) |
+| `src/markdown/render.ts` | Renders markdown → sanitized, styled HTML and bridges it to the HTML annotation surface |
+| `src/markdown/sanitize.ts` | String-based sanitizer (strips script/style/handlers) for rendered markdown |
+| `src/markdown/html-to-markdown.ts` | HTML → markdown conversion (Turndown + GFM) for `--markdown` inputs |
+| `src/markdown/server.ts` | Thin wrapper that renders markdown then delegates to the HTML review server |
+| `src/markdown/feedback.ts` | Formats markdown annotations into the agent message |
+| `src/folder/source.ts` | Walks a directory (inside-`cwd`), filters annotatable files, groups by folder |
+| `src/folder/page.ts` | Browser file-browser UI (collapsible folder groups, counts, kind pills) |
+| `src/folder/server.ts` | One token-guarded server hosting the file browser + per-file annotation view |
+| `src/folder/feedback.ts` | Formats per-file folder annotations (path-prefixed) into the agent message |
+| `src/annotate/http.ts` | Shared server bootstrap: one-time token, loopback random-port bind, body read |
+| `src/annotate/theme.ts` | Shared dark `:root` palette reused by the html/folder pages and markdown render |
 | `src/types.ts` | Shared types |
 
 ## License

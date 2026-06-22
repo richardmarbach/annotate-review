@@ -15,26 +15,47 @@ function commentBlock(c: HtmlComment): string[] {
   return out;
 }
 
+/** Identifying metadata shared by every annotatable source (html/markdown). */
+export interface FeedbackSourceMeta {
+  title: string;
+  origin: string;
+}
+
+/** Per-artifact wording so the shared formatter reads correctly per mode. */
+export interface FeedbackLabels {
+  /** Heading lead, e.g. "HTML artifact" or "Markdown document". */
+  artifact: string;
+  /** Sentence describing what was annotated. */
+  intro: string;
+}
+
+const HTML_LABELS: FeedbackLabels = {
+  artifact: "HTML artifact",
+  intro:
+    "The reviewer annotated the rendered HTML artifact below. Each element comment is anchored " +
+    "by a CSS selector and the text the element contained. Address each comment and the overall notes.",
+};
+
 /**
- * Render the human's HTML annotations into a markdown message for the agent.
+ * Render the human's annotations into a markdown message for the agent. Shared
+ * across html / markdown modes so every source produces the same structured
+ * message (overall notes + per-element entries: tag, selector, text, comment).
  * Returns null when there is nothing actionable to send.
  */
-export function formatHtmlFeedback(
-  source: HtmlSource,
+export function formatAnnotationFeedback(
+  source: FeedbackSourceMeta,
   result: HtmlReviewResult,
+  labels: FeedbackLabels,
 ): string | null {
   const summary = result.summary.trim();
   const comments = result.comments;
   if (!summary && comments.length === 0) return null;
 
   const out: string[] = [];
-  out.push(`# HTML artifact annotation: ${source.title}`);
+  out.push(`# ${labels.artifact} annotation: ${source.title}`);
   out.push(`Source: ${source.origin}`);
   out.push("");
-  out.push(
-    "The reviewer annotated the rendered HTML artifact below. Each element comment is anchored " +
-      "by a CSS selector and the text the element contained. Address each comment and the overall notes.",
-  );
+  out.push(labels.intro);
   out.push("");
 
   if (summary) {
@@ -50,4 +71,15 @@ export function formatHtmlFeedback(
   }
 
   return out.join("\n").trimEnd();
+}
+
+/**
+ * Render the human's HTML annotations into a markdown message for the agent.
+ * Returns null when there is nothing actionable to send.
+ */
+export function formatHtmlFeedback(
+  source: HtmlSource,
+  result: HtmlReviewResult,
+): string | null {
+  return formatAnnotationFeedback(source, result, HTML_LABELS);
 }
