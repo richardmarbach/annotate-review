@@ -6,6 +6,7 @@ import {
   type TUI,
   visibleWidth,
 } from "@earendil-works/pi-tui";
+import { getLanguageFromPath, highlightCode } from "@earendil-works/pi-coding-agent";
 import { type AnchorLine, resolveAnchor } from "./anchor.ts";
 import { countChanges, fileStatusLabel } from "./diff.ts";
 import {
@@ -36,7 +37,15 @@ type Row =
   | { type: "fileHeader"; key: string; file: DiffFile }
   | { type: "note"; text: string }
   | { type: "hunkHeader"; text: string }
-  | { type: "line"; key: string; kind: "add" | "del" | "context"; oldNo?: number; newNo?: number; content: string }
+  | {
+      type: "line";
+      key: string;
+      kind: "add" | "del" | "context";
+      oldNo?: number;
+      newNo?: number;
+      content: string;
+      lang?: string;
+    }
   | { type: "comment"; text: string; tone: "label" | "body" }
   | { type: "spacer" };
 
@@ -78,6 +87,8 @@ export class ReviewComponent implements Component {
   private comments = new Map<string, CommentEntry[]>();
   private coveredIndices = new Set<number>();
   private summary = "";
+  private fileLang = new Map<string, string | undefined>();
+  private highlightCache = new Map<string, string>();
 
   private cursor = 0;
   private scrollTop = 0;
@@ -116,8 +127,25 @@ export class ReviewComponent implements Component {
     return `L:${file}|new|${l.newLine ?? 0}`;
   }
 
+  /** Syntax-highlight a single line for the file's language; null when unknown. */
+  private highlightContent(lang: string | undefined, content: string): string | null {
+    if (!lang) return null;
+    const key = `${lang}\u0000${content}`;
+    const cached = this.highlightCache.get(key);
+    if (cached !== undefined) return cached;
+    let out: string;
+    try {
+      out = highlightCode(content, lang)[0] ?? content;
+    } catch {
+      out = content;
+    }
+    this.highlightCache.set(key, out);
+    return out;
+  }
+
   private buildMeta(): void {
     for (const file of this.parsed.files) {
+      this.fileLang.set(file.path, getLanguageFromPath(file.path));
       this.lineMeta.set(`F:${file.path}`, { file: file.path, content: "", fileLevel: true });
       for (const hunk of file.hunks) {
         for (const l of hunk.lines) {
@@ -178,6 +206,7 @@ export class ReviewComponent implements Component {
             oldNo: l.oldLine,
             newNo: l.newLine,
             content: l.content,
+            lang: this.fileLang.get(file.path),
           });
           pushComments(key);
         }
@@ -655,7 +684,11 @@ export class ReviewComponent implements Component {
           color = "toolDiffRemoved";
         }
         const gutter = t.fg("dim", `${oldNo} ${newNo} `);
-        const content = t.fg(color, `${sign} ${row.content}`);
+        const highlighted = this.highlightContent(row.lang, row.content);
+        const content =
+          highlighted !== null
+            ? t.fg(color, `${sign} `) + highlighted
+            : t.fg(color, `${sign} ${row.content}`);
         body = gutter + content;
         break;
       }
