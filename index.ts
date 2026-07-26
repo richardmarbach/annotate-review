@@ -687,7 +687,18 @@ export default function (pi: ExtensionAPI) {
       if (surface === "web") {
         result = await runWebReview(ctx, provider);
       } else if (surface === "nvim") {
-        const outcome = await runNvimReview(ctx, source, parsed, { nvimCmd });
+        const outcome = await runNvimReview(ctx, source, parsed, {
+          nvimCmd,
+          mode: target.kind === "local" ? "edit" : "unified",
+          cwd: ctx.cwd,
+          oldContent:
+            target.kind === "local"
+              ? async (p) => {
+                  const r = await readFileContent(exec, ctx.cwd, { diffType, base }, p, "old");
+                  return r.content;
+                }
+              : undefined,
+        });
         if (outcome.ok) {
           result = outcome.result;
         } else {

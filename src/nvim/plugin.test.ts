@@ -7,15 +7,17 @@ import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { parseUnifiedDiff } from "../diff.ts";
 import { formatFeedback } from "../feedback.ts";
-import { buildReviewSpec, parseReviewResult } from "./spec.ts";
+import { buildReviewSpec, parseReviewResult, type ReviewSpec } from "./spec.ts";
 import type { ReviewSource } from "../types.ts";
 
 const PLUGIN = join(dirname(fileURLToPath(import.meta.url)), "plugin.lua");
 
 function hasNvim(): boolean {
-  const r = spawnSync("nvim", ["--version"], { encoding: "utf8" });
-  return r.status === 0;
+  return spawnSync("nvim", ["--version"], { encoding: "utf8" }).status === 0;
 }
+
+const OLD_FOO = "const a = 1;\nconst b = 2;\nconst d = 5;\n";
+const NEW_FOO = "const a = 1;\nconst b = 3;\nconst c = 4;\nconst d = 5;\n";
 
 const DIFF = `diff --git a/foo.ts b/foo.ts
 --- a/foo.ts
@@ -28,10 +30,11 @@ const DIFF = `diff --git a/foo.ts b/foo.ts
  const d = 5;
 `;
 
-// Per-file buffer layout the plugin renders for foo.ts (1-indexed):
-//   1 diff --git   2 ---   3 +++   4 @@   5 " const a"  6 "-const b=2"
-//   7 "+const b=3" 8 "+const c=4" 9 " const d"
-// So line 7 is new line 2; 7..8 is the new-side range 2..3.
+// Worktree foo.ts (new side) is the real buffer, so its rows ARE new-side line
+// numbers at launch:
+//   1 const a = 1;   2 const b = 3;   3 const c = 4;   4 const d = 5;
+// The old scratch holds OLD_FOO:
+//   1 const a = 1;   2 const b = 2;   3 const d = 5;
 
 const MULTI_DIFF = `diff --git a/src/one.ts b/src/one.ts
 --- a/src/one.ts
@@ -56,49 +59,38 @@ diff --git a/README.md b/README.md
 `;
 
 interface Dump {
-  panel_lines: string[];
-  panel_rows: Record<string, { kind: string; name: string; file?: string }>;
+  mode: string;
+  title: string;
+  qf: { bufname: string; lnum: number; text: string }[];
   current: string;
-  extmarks: Record<string, number>;
   comment_count: number;
-  panel_hl: number;
-  ts_active: boolean;
+  extmarks: Record<string, number>;
+  edit_diff: boolean;
+  old_diff: boolean;
+  modified: number;
 }
 
-// Whether this nvim has the tree-sitter `diff` parser available.
-function hasDiffParser(): boolean {
-  const r = spawnSync(
-    "nvim",
-    [
-      "--headless",
-      "-n",
-      "-c",
-      "lua local ok = pcall(vim.treesitter.start, vim.api.nvim_create_buf(false, true), 'diff'); io.stderr:write(ok and 'YES' or 'NO')",
-      "-c",
-      "qa!",
-    ],
-    { encoding: "utf8" },
-  );
-  return (r.stderr ?? "").includes("YES");
+function source(title = "Uncommitted changes"): ReviewSource {
+  return { kind: "local", title, diffText: DIFF };
 }
 
-function runNvim(specText: string, drive: string, resultPath: string): ReturnType<typeof spawnSync> {
-  const dir = mkdtempSync(join(tmpdir(), "nvim-review-"));
+function writeSpecFile(dir: string, spec: ReviewSpec): string {
   const specPath = join(dir, "spec.json");
-  writeFileSync(specPath, specText);
-  const r = spawnSync(
+  writeFileSync(specPath, JSON.stringify(spec));
+  return specPath;
+}
+
+function runNvim(
+  specPath: string,
+  drive: string,
+  resultPath: string,
+  cwd?: string,
+): ReturnType<typeof spawnSync> {
+  return spawnSync(
     "nvim",
-    [
-      "--headless",
-      "-n",
-      "--cmd",
-      "set noswapfile",
-      "-c",
-      "lua dofile(vim.env.ANNOTATE_REVIEW_PLUGIN)",
-      "-c",
-      drive,
-    ],
+    ["--headless", "-c", "lua dofile(vim.env.ANNOTATE_REVIEW_PLUGIN)", "-c", drive],
     {
+      cwd,
       env: {
         ...process.env,
         ANNOTATE_REVIEW_PLUGIN: PLUGIN,
@@ -109,40 +101,339 @@ function runNvim(specText: string, drive: string, resultPath: string): ReturnTyp
       timeout: 20_000,
     },
   );
-  rmSync(dir, { recursive: true, force: true });
-  return r;
 }
 
-test("headless nvim renders the diff, anchors a comment, and submits", { skip: !hasNvim() }, () => {
+async function editSpec(cwd: string, diffText = DIFF, old = OLD_FOO): Promise<ReviewSpec> {
+  return buildReviewSpec({ kind: "local", title: "Uncommitted changes", diffText }, parseUnifiedDiff(diffText), {
+    mode: "edit",
+    cwd,
+    oldContent: async () => old,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Edit mode.
+// ---------------------------------------------------------------------------
+
+test("edit mode builds a quickfix list of files + hunks and diffs both panes", { skip: !hasNvim() }, async () => {
   const dir = mkdtempSync(join(tmpdir(), "nvim-review-"));
   try {
+    writeFileSync(join(dir, "foo.ts"), NEW_FOO);
+    const dumpPath = join(dir, "dump.json");
     const resultPath = join(dir, "result.json");
-    const source: ReviewSource = {
-      kind: "local",
-      title: "Uncommitted changes",
-      diffText: DIFF,
-    };
-    const specText = JSON.stringify(buildReviewSpec(source, parseUnifiedDiff(DIFF)));
+    const specPath = writeSpecFile(dir, await editSpec(dir));
+
+    const drive = `lua AnnotateReview.test_open_file('foo.ts'); AnnotateReview.test_dump('${dumpPath}'); vim.cmd('qa!')`;
+    const r = runNvim(specPath, drive, resultPath, dir);
+    assert.equal(r.status, 0, `nvim exited non-zero: ${r.stderr}`);
+
+    const dump = JSON.parse(readFileSync(dumpPath, "utf8")) as Dump;
+    assert.equal(dump.mode, "edit");
+    assert.equal(dump.title, "Uncommitted changes");
+    // Header entry for the file + one hunk entry.
+    const header = dump.qf.find((q) => /M foo\.ts\s+\+2 -1/.test(q.text));
+    assert.ok(header, `expected a file header entry, got ${JSON.stringify(dump.qf)}`);
+    const hunk = dump.qf.find((q) => q.text.startsWith("@@") && q.lnum === 1);
+    assert.ok(hunk, "expected a hunk entry at newStart 1");
+    // Native diff mode is active in both panes.
+    assert.equal(dump.edit_diff, true);
+    assert.equal(dump.old_diff, true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("edit mode opens the real file; :w writes edits to disk", { skip: !hasNvim() }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "nvim-review-"));
+  try {
+    const foo = join(dir, "foo.ts");
+    writeFileSync(foo, NEW_FOO);
+    const resultPath = join(dir, "result.json");
+    const specPath = writeSpecFile(dir, await editSpec(dir));
 
     const drive =
-      "lua AnnotateReview.summary = 'Overall notes'; " +
-      "AnnotateReview.test_add_comment('foo.ts', 7, 8, 'Range comment', 'suggestion', 'const b = 3;'); " +
-      "AnnotateReview.submit(false)";
+      "lua AnnotateReview.test_open_file('foo.ts'); " +
+      "vim.api.nvim_buf_set_lines(0, 1, 2, false, {'const b = 42;'}); " +
+      "vim.cmd('write'); vim.cmd('qa!')";
+    const r = runNvim(specPath, drive, resultPath, dir);
+    assert.equal(r.status, 0, `nvim exited non-zero: ${r.stderr}`);
 
-    const r = runNvim(specText, drive, resultPath);
+    assert.match(readFileSync(foo, "utf8"), /const b = 42;/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("edit mode anchors new / old / file-level comments at creation coordinates", { skip: !hasNvim() }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "nvim-review-"));
+  try {
+    writeFileSync(join(dir, "foo.ts"), NEW_FOO);
+    const resultPath = join(dir, "result.json");
+    const specPath = writeSpecFile(dir, await editSpec(dir));
+
+    const drive =
+      "lua AnnotateReview.summary = 'Overall'; " +
+      "AnnotateReview.test_add_comment('foo.ts', 2, 2, 'new', 'new-side note', 'suggestion'); " +
+      "AnnotateReview.test_add_comment('foo.ts', 2, 2, 'old', 'old-side note'); " +
+      "AnnotateReview.test_add_comment('foo.ts', 0, 0, nil, 'file note'); " +
+      "AnnotateReview.submit(false)";
+    const r = runNvim(specPath, drive, resultPath, dir);
     assert.equal(r.status, 0, `nvim exited non-zero: ${r.stderr}`);
 
     const result = parseReviewResult(readFileSync(resultPath, "utf8"));
-    assert.ok(result, "result.json should deserialize");
-    assert.equal(result!.summary, "Overall notes");
-    assert.equal(result!.approved, false);
-    assert.equal(result!.comments.length, 1);
+    assert.ok(result);
+    const byBody = (b: string) => result!.comments.find((c) => c.body === b)!;
+
+    const newC = byBody("new-side note");
+    assert.equal(newC.side, "new");
+    assert.equal(newC.line, 2);
+    assert.equal(newC.endLine, 2);
+    assert.equal(newC.lineContent, "const b = 3;");
+    assert.equal(newC.label, "suggestion");
+
+    const oldC = byBody("old-side note");
+    assert.equal(oldC.side, "old");
+    assert.equal(oldC.line, 2);
+    assert.equal(oldC.lineContent, "const b = 2;");
+
+    const fileC = byBody("file note");
+    assert.equal(fileC.line, 0);
+    assert.equal(fileC.endLine, 0);
+
+    // Feedback renders without throwing for every anchor kind.
+    assert.ok(formatFeedback(source(), result!));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("edit mode keeps the creation-time line when text drifts above a comment", { skip: !hasNvim() }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "nvim-review-"));
+  try {
+    writeFileSync(join(dir, "foo.ts"), NEW_FOO);
+    const resultPath = join(dir, "result.json");
+    const specPath = writeSpecFile(dir, await editSpec(dir));
+
+    // Comment on new-side line 2, then insert a line at the very top.
+    const drive =
+      "lua AnnotateReview.test_add_comment('foo.ts', 2, 2, 'new', 'anchored'); " +
+      "vim.api.nvim_buf_set_lines(0, 0, 0, false, {'// inserted top'}); " +
+      "AnnotateReview.submit(false)";
+    const r = runNvim(specPath, drive, resultPath, dir);
+    assert.equal(r.status, 0, `nvim exited non-zero: ${r.stderr}`);
+
+    const result = parseReviewResult(readFileSync(resultPath, "utf8"));
+    assert.ok(result);
+    assert.equal(result!.comments[0].line, 2, "anchor keeps its creation-time line number");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("edit mode dirty submit: force-yes writes buffers and result", { skip: !hasNvim() }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "nvim-review-"));
+  try {
+    const foo = join(dir, "foo.ts");
+    writeFileSync(foo, NEW_FOO);
+    const resultPath = join(dir, "result.json");
+    const specPath = writeSpecFile(dir, await editSpec(dir));
+
+    const drive =
+      "lua AnnotateReview.test_open_file('foo.ts'); " +
+      "vim.api.nvim_buf_set_lines(0, 1, 2, false, {'const b = 7;'}); " +
+      "AnnotateReview.set_force_confirm(1); " +
+      "AnnotateReview.submit(false)";
+    const r = runNvim(specPath, drive, resultPath, dir);
+    assert.equal(r.status, 0, `nvim exited non-zero: ${r.stderr}`);
+
+    assert.match(readFileSync(foo, "utf8"), /const b = 7;/, "buffer written on submit");
+    assert.ok(parseReviewResult(readFileSync(resultPath, "utf8")), "result written");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("edit mode dirty submit: cancel leaves no result", { skip: !hasNvim() }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "nvim-review-"));
+  try {
+    const foo = join(dir, "foo.ts");
+    writeFileSync(foo, NEW_FOO);
+    const resultPath = join(dir, "result.json");
+    const specPath = writeSpecFile(dir, await editSpec(dir));
+
+    const drive =
+      "lua AnnotateReview.test_open_file('foo.ts'); " +
+      "vim.api.nvim_buf_set_lines(0, 1, 2, false, {'const b = 9;'}); " +
+      "AnnotateReview.set_force_confirm(3); " +
+      "AnnotateReview.submit(false); " +
+      "vim.cmd('qa!')";
+    const r = runNvim(specPath, drive, resultPath, dir);
+    assert.equal(r.status, 0, `nvim exited non-zero: ${r.stderr}`);
+    assert.throws(() => readFileSync(resultPath, "utf8"), /ENOENT/, "cancel submits nothing");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("edit mode marks files viewed and formats cross-surface", { skip: !hasNvim() }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "nvim-review-"));
+  try {
+    writeFileSync(join(dir, "foo.ts"), NEW_FOO);
+    const resultPath = join(dir, "result.json");
+    const specPath = writeSpecFile(dir, await editSpec(dir));
+
+    const drive =
+      "lua AnnotateReview.summary = 'Looks good'; " +
+      "AnnotateReview.test_mark_viewed('foo.ts'); " +
+      "AnnotateReview.submit(false)";
+    const r = runNvim(specPath, drive, resultPath, dir);
+    assert.equal(r.status, 0, `nvim exited non-zero: ${r.stderr}`);
+
+    const result = parseReviewResult(readFileSync(resultPath, "utf8"));
+    assert.ok(result);
+    assert.deepEqual(result!.viewed, ["foo.ts"]);
+    assert.match(formatFeedback(source(), result!)!, /## Files marked reviewed\n- foo\.ts/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("edit mode handles added, deleted, and binary files without crashing", { skip: !hasNvim() }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "nvim-review-"));
+  try {
+    writeFileSync(join(dir, "added.ts"), "const fresh = 1;\n");
+    const dumpPath = join(dir, "dump.json");
+    const resultPath = join(dir, "result.json");
+    const spec: ReviewSpec = {
+      source: { title: "Mixed", kind: "local" },
+      mode: "edit",
+      cwd: dir,
+      files: [
+        {
+          oldPath: "added.ts",
+          newPath: "added.ts",
+          path: "added.ts",
+          status: "added",
+          binary: false,
+          hunks: [
+            {
+              header: "@@ -0,0 +1 @@",
+              oldStart: 0,
+              oldCount: 0,
+              newStart: 1,
+              newCount: 1,
+              lines: [{ kind: "add", content: "const fresh = 1;", newLine: 1 }],
+            },
+          ],
+        },
+        {
+          oldPath: "gone.ts",
+          newPath: "gone.ts",
+          path: "gone.ts",
+          status: "deleted",
+          binary: false,
+          oldContent: "const gone = 1;\nconst also = 2;\n",
+          hunks: [
+            {
+              header: "@@ -1,2 +0,0 @@",
+              oldStart: 1,
+              oldCount: 2,
+              newStart: 0,
+              newCount: 0,
+              lines: [
+                { kind: "del", content: "const gone = 1;", oldLine: 1 },
+                { kind: "del", content: "const also = 2;", oldLine: 2 },
+              ],
+            },
+          ],
+        },
+        {
+          oldPath: "logo.png",
+          newPath: "logo.png",
+          path: "logo.png",
+          status: "modified",
+          binary: true,
+          hunks: [],
+        },
+      ],
+    };
+    const specPath = writeSpecFile(dir, spec);
+
+    const drive =
+      "lua AnnotateReview.test_open_file('gone.ts'); " +
+      `AnnotateReview.test_dump('${dumpPath}'); vim.cmd('qa!')`;
+    const r = runNvim(specPath, drive, resultPath, dir);
+    assert.equal(r.status, 0, `nvim exited non-zero: ${r.stderr}`);
+
+    const dump = JSON.parse(readFileSync(dumpPath, "utf8")) as Dump;
+    const text = dump.qf.map((q) => q.text).join("\n");
+    assert.match(text, /A added\.ts/);
+    assert.match(text, /D gone\.ts/);
+    assert.match(text, /logo\.png/);
+    assert.match(text, /\(binary\)/);
+    // Deleted file: old pane shows the removed content (diff active there).
+    assert.equal(dump.current, "gone.ts");
+    assert.equal(dump.old_diff, true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Unified mode (PR/MR fallback).
+// ---------------------------------------------------------------------------
+
+test("unified mode renders scratch diffs and a working quickfix list", { skip: !hasNvim() }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "nvim-review-"));
+  try {
+    const dumpPath = join(dir, "dump.json");
+    const resultPath = join(dir, "result.json");
+    const src: ReviewSource = { kind: "github", title: "PR #1", diffText: MULTI_DIFF };
+    const spec = await buildReviewSpec(src, parseUnifiedDiff(MULTI_DIFF), { mode: "unified" });
+    const specPath = writeSpecFile(dir, spec);
+
+    const drive =
+      "lua AnnotateReview.test_add_comment('src/one.ts', 6, 6, nil, 'on one'); " +
+      `AnnotateReview.test_dump('${dumpPath}'); vim.cmd('qa!')`;
+    const r = runNvim(specPath, drive, resultPath, dir);
+    assert.equal(r.status, 0, `nvim exited non-zero: ${r.stderr}`);
+
+    const dump = JSON.parse(readFileSync(dumpPath, "utf8")) as Dump;
+    assert.equal(dump.mode, "unified");
+    assert.equal(dump.title, "PR #1");
+    const text = dump.qf.map((q) => q.text).join("\n");
+    assert.match(text, /M src\/one\.ts\s+\+1 -0/);
+    assert.match(text, /M src\/two\.ts\s+\+1 -1/);
+    assert.match(text, /M README\.md/);
+    // The comment landed on src/one.ts's scratch buffer.
+    assert.equal(dump.extmarks["src/one.ts"], 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("unified mode anchors a range comment on the new side", { skip: !hasNvim() }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "nvim-review-"));
+  try {
+    const resultPath = join(dir, "result.json");
+    const src: ReviewSource = { kind: "github", title: "PR", diffText: DIFF };
+    const spec = await buildReviewSpec(src, parseUnifiedDiff(DIFF), { mode: "unified" });
+    const specPath = writeSpecFile(dir, spec);
+
+    // Unified buffer layout for foo.ts (1-indexed): row 7 = "+const b = 3",
+    // row 8 = "+const c = 4" → new-side range 2..3.
+    const drive =
+      "lua AnnotateReview.test_add_comment('foo.ts', 7, 8, nil, 'Range', 'suggestion', 'const b = 3;'); " +
+      "AnnotateReview.submit(false)";
+    const r = runNvim(specPath, drive, resultPath, dir);
+    assert.equal(r.status, 0, `nvim exited non-zero: ${r.stderr}`);
+
+    const result = parseReviewResult(readFileSync(resultPath, "utf8"));
+    assert.ok(result);
     const c = result!.comments[0];
-    assert.equal(c.file, "foo.ts");
     assert.equal(c.side, "new");
     assert.equal(c.line, 2);
     assert.equal(c.endLine, 3);
-    assert.equal(c.body, "Range comment");
     assert.equal(c.label, "suggestion");
     assert.equal(c.suggestion, "const b = 3;");
   } finally {
@@ -150,13 +441,17 @@ test("headless nvim renders the diff, anchors a comment, and submits", { skip: !
   }
 });
 
-test("headless nvim quit-without-submit leaves no result (a cancel)", { skip: !hasNvim() }, () => {
+// ---------------------------------------------------------------------------
+// Common flows.
+// ---------------------------------------------------------------------------
+
+test("quit-without-submit leaves no result (a cancel)", { skip: !hasNvim() }, async () => {
   const dir = mkdtempSync(join(tmpdir(), "nvim-review-"));
   try {
+    writeFileSync(join(dir, "foo.ts"), NEW_FOO);
     const resultPath = join(dir, "result.json");
-    const source: ReviewSource = { kind: "local", title: "Uncommitted changes", diffText: DIFF };
-    const specText = JSON.stringify(buildReviewSpec(source, parseUnifiedDiff(DIFF)));
-    const r = runNvim(specText, "qa!", resultPath);
+    const specPath = writeSpecFile(dir, await editSpec(dir));
+    const r = runNvim(specPath, "qa!", resultPath, dir);
     assert.equal(r.status, 0, `nvim exited non-zero: ${r.stderr}`);
     assert.throws(() => readFileSync(resultPath, "utf8"), /ENOENT/);
   } finally {
@@ -164,183 +459,32 @@ test("headless nvim quit-without-submit leaves no result (a cancel)", { skip: !h
   }
 });
 
-test("panel renders a directory tree with status letters and stats", { skip: !hasNvim() }, () => {
+test("g? opens a floating help window listing the keybindings", { skip: !hasNvim() }, async () => {
   const dir = mkdtempSync(join(tmpdir(), "nvim-review-"));
   try {
-    const dumpPath = join(dir, "dump.json");
-    const resultPath = join(dir, "result.json");
-    const source: ReviewSource = { kind: "local", title: "Changes", diffText: MULTI_DIFF };
-    const specText = JSON.stringify(buildReviewSpec(source, parseUnifiedDiff(MULTI_DIFF)));
-
-    const drive = `lua AnnotateReview.test_dump('${dumpPath}'); vim.cmd('qa!')`;
-    const r = runNvim(specText, drive, resultPath);
-    assert.equal(r.status, 0, `nvim exited non-zero: ${r.stderr}`);
-
-    const dump = JSON.parse(readFileSync(dumpPath, "utf8")) as Dump;
-    const text = dump.panel_lines.join("\n");
-    // Header summarizes the whole change set (3 files).
-    assert.match(dump.panel_lines[0], /Changes\s+3 files/);
-    // Root file (README.md) shows before the src/ directory node.
-    assert.match(text, /M .*README\.md\s+\+1 -0/);
-    assert.match(text, /\u25be src\//);
-    assert.match(text, /M .*one\.ts\s+\+1 -0/);
-    assert.match(text, /M .*two\.ts\s+\+1 -1/);
-    // panel_rows maps some line to the src/one.ts file node.
-    const fileRows = Object.values(dump.panel_rows).filter((n) => n.file === "src/one.ts");
-    assert.equal(fileRows.length, 1);
-    assert.equal(fileRows[0].kind, "file");
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test("sidebar colors elements and diff buffers use tree-sitter when available", { skip: !hasNvim() }, () => {
-  const dir = mkdtempSync(join(tmpdir(), "nvim-review-"));
-  try {
-    const dumpPath = join(dir, "dump.json");
-    const resultPath = join(dir, "result.json");
-    const source: ReviewSource = { kind: "local", title: "Changes", diffText: MULTI_DIFF };
-    const specText = JSON.stringify(buildReviewSpec(source, parseUnifiedDiff(MULTI_DIFF)));
-
-    const drive = `lua AnnotateReview.test_dump('${dumpPath}'); vim.cmd('qa!')`;
-    const r = runNvim(specText, drive, resultPath);
-    assert.equal(r.status, 0, `nvim exited non-zero: ${r.stderr}`);
-
-    const dump = JSON.parse(readFileSync(dumpPath, "utf8")) as Dump;
-    // The panel applies highlight-group extmarks (status letters, stats, dirs)
-    // so it tracks the active colorscheme rather than rendering plain text.
-    assert.ok(dump.panel_hl > 0, "panel should carry colorscheme highlight spans");
-    // Tree-sitter highlighting is active on the diff buffer exactly when the
-    // `diff` parser is installed; otherwise it falls back to regex syntax.
-    assert.equal(dump.ts_active, hasDiffParser());
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test("open_file swaps the diff buffer; hidden buffers keep their comments", { skip: !hasNvim() }, () => {
-  const dir = mkdtempSync(join(tmpdir(), "nvim-review-"));
-  try {
-    const dumpPath = join(dir, "dump.json");
-    const resultPath = join(dir, "result.json");
-    const source: ReviewSource = { kind: "local", title: "Changes", diffText: MULTI_DIFF };
-    const specText = JSON.stringify(buildReviewSpec(source, parseUnifiedDiff(MULTI_DIFF)));
-
-    // Comment on one.ts (new line 2 = buffer row 6), then on two.ts, then switch
-    // back to one.ts and dump: one.ts must still carry its extmark.
-    const drive =
-      "lua " +
-      "AnnotateReview.test_add_comment('src/one.ts', 6, 6, 'on one'); " +
-      "AnnotateReview.test_add_comment('src/two.ts', 6, 6, 'on two'); " +
-      "AnnotateReview.test_open_file('src/one.ts'); " +
-      `AnnotateReview.test_dump('${dumpPath}'); vim.cmd('qa!')`;
-    const r = runNvim(specText, drive, resultPath);
-    assert.equal(r.status, 0, `nvim exited non-zero: ${r.stderr}`);
-
-    const dump = JSON.parse(readFileSync(dumpPath, "utf8")) as Dump;
-    assert.equal(dump.current, "src/one.ts");
-    assert.equal(dump.comment_count, 2);
-    // Each file's own buffer kept its comment extmark across the hide/show swap.
-    assert.equal(dump.extmarks["src/one.ts"], 1);
-    assert.equal(dump.extmarks["src/two.ts"], 1);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test("marking files viewed populates result.viewed and formats cross-surface", { skip: !hasNvim() }, () => {
-  const dir = mkdtempSync(join(tmpdir(), "nvim-review-"));
-  try {
-    const resultPath = join(dir, "result.json");
-    const source: ReviewSource = { kind: "local", title: "Changes", diffText: MULTI_DIFF };
-    const specText = JSON.stringify(buildReviewSpec(source, parseUnifiedDiff(MULTI_DIFF)));
-
-    const drive =
-      "lua " +
-      "AnnotateReview.summary = 'Looks good'; " +
-      "AnnotateReview.test_mark_viewed('src/two.ts'); " +
-      "AnnotateReview.test_mark_viewed('README.md'); " +
-      "AnnotateReview.submit(false)";
-    const r = runNvim(specText, drive, resultPath);
-    assert.equal(r.status, 0, `nvim exited non-zero: ${r.stderr}`);
-
-    const result = parseReviewResult(readFileSync(resultPath, "utf8"));
-    assert.ok(result);
-    assert.deepEqual(result!.viewed, ["README.md", "src/two.ts"]);
-
-    const feedback = formatFeedback(source, result!);
-    assert.ok(feedback);
-    assert.match(feedback!, /## Files marked reviewed\n- README\.md\n- src\/two\.ts/);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test("g? opens a floating help window listing the keybindings", { skip: !hasNvim() }, () => {
-  const dir = mkdtempSync(join(tmpdir(), "nvim-review-"));
-  try {
+    writeFileSync(join(dir, "foo.ts"), NEW_FOO);
     const helpPath = join(dir, "help.json");
     const resultPath = join(dir, "result.json");
-    const source: ReviewSource = { kind: "local", title: "Changes", diffText: MULTI_DIFF };
-    const specText = JSON.stringify(buildReviewSpec(source, parseUnifiedDiff(MULTI_DIFF)));
+    const specPath = writeSpecFile(dir, await editSpec(dir));
 
     const drive =
-      "lua " +
-      "AnnotateReview.test_show_help(); " +
+      "lua AnnotateReview.test_show_help(); " +
       "local win = AnnotateReview.help_win; " +
       "local cfg = vim.api.nvim_win_get_config(win); " +
       "local lines = vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(win), 0, -1, false); " +
       `vim.fn.writefile({ vim.json.encode({ relative = cfg.relative, lines = lines }) }, '${helpPath}'); ` +
       "vim.cmd('qa!')";
-    const r = runNvim(specText, drive, resultPath);
+    const r = runNvim(specPath, drive, resultPath, dir);
     assert.equal(r.status, 0, `nvim exited non-zero: ${r.stderr}`);
 
-    const help = JSON.parse(readFileSync(helpPath, "utf8")) as {
-      relative: string;
-      lines: string[];
-    };
-    assert.equal(help.relative, "editor", "help is a floating window");
+    const help = JSON.parse(readFileSync(helpPath, "utf8")) as { relative: string; lines: string[] };
+    assert.equal(help.relative, "editor");
     const text = help.lines.join("\n");
-    assert.match(text, /File panel/);
-    assert.match(text, /Diff window/);
+    assert.match(text, /Navigation/);
+    assert.match(text, /Review actions/);
     assert.match(text, /Global/);
-    assert.match(text, /<CR> \/ o\s+Open file/);
+    assert.match(text, /:copen/);
     assert.match(text, /g\?\s+Toggle this help/);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test("folding a directory hides its children; toggling restores them", { skip: !hasNvim() }, () => {
-  const dir = mkdtempSync(join(tmpdir(), "nvim-review-"));
-  try {
-    const foldedPath = join(dir, "folded.json");
-    const restoredPath = join(dir, "restored.json");
-    const resultPath = join(dir, "result.json");
-    const source: ReviewSource = { kind: "local", title: "Changes", diffText: MULTI_DIFF };
-    const specText = JSON.stringify(buildReviewSpec(source, parseUnifiedDiff(MULTI_DIFF)));
-
-    const drive =
-      "lua " +
-      "AnnotateReview.test_toggle_fold('src'); " +
-      `AnnotateReview.test_dump('${foldedPath}'); ` +
-      "AnnotateReview.test_toggle_fold('src'); " +
-      `AnnotateReview.test_dump('${restoredPath}'); vim.cmd('qa!')`;
-    const r = runNvim(specText, drive, resultPath);
-    assert.equal(r.status, 0, `nvim exited non-zero: ${r.stderr}`);
-
-    const folded = JSON.parse(readFileSync(foldedPath, "utf8")) as Dump;
-    const restored = JSON.parse(readFileSync(restoredPath, "utf8")) as Dump;
-    const foldedText = folded.panel_lines.join("\n");
-    const restoredText = restored.panel_lines.join("\n");
-    // Collapsed: src/ shows a ▸ marker and neither child file is listed.
-    assert.match(foldedText, /\u25b8 src\//);
-    assert.doesNotMatch(foldedText, /one\.ts/);
-    assert.doesNotMatch(foldedText, /two\.ts/);
-    // Restored: children are back.
-    assert.match(restoredText, /\u25be src\//);
-    assert.match(restoredText, /one\.ts/);
-    assert.match(restoredText, /two\.ts/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

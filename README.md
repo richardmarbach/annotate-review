@@ -277,54 +277,73 @@ Surface selection (diff review only):
 
 pi hands its terminal to Neovim in place (no server, no extra pane): the diff is
 written to a temp `spec.json`, nvim renders it, and on submit the plugin writes
-`result.json` and quits. Quitting without submitting (`:q`/`q`) is a cancel. If
-nvim can't be launched, the review falls back to the built-in TUI with a notice.
+`result.json` and quits. Quitting without submitting is a cancel. If nvim can't
+be launched, the review falls back to the built-in TUI with a notice.
 
-The review opens as a [Diffview](https://github.com/sindrets/diffview.nvim)-style
-two-pane layout in a single tabpage: a narrow **file panel** on the left listing
-every changed file as a collapsible directory tree (with a status letter and
-`+adds -dels` counts, plus a `✓` once you mark a file reviewed), and the **diff**
-for the selected file on the right. If [`nvim-web-devicons`](https://github.com/nvim-tree/nvim-web-devicons)
-is installed it adds file-type glyphs; otherwise the panel degrades to plain
-text.
+### Two review modes
 
-**File panel** (left window):
+The surface renders in one of two modes, chosen by the source:
+
+- **Edit mode** (local git changes) opens each changed file as nvim's **native
+  diff** over the **real working-tree file**. The right pane *is* the file on
+  disk (modifiable, swap/undo, `:w` all work), diffed against a read-only
+  scratch of the old side on the left. You can fix issues while reviewing and
+  write them straight to disk; built-in diff features (`]c`/`[c`, `do`/`dp`,
+  live re-diff, folds) all work. Because the buffer is the real file, you can
+  also comment on unchanged lines.
+- **Unified mode** (GitHub PRs / GitLab MRs) keeps a read-only unified-diff
+  scratch buffer per file (no local checkout is assumed).
+
+Both modes navigate with the **quickfix list** instead of a file tree: run
+`:copen` for the list (one header entry per file plus one entry per hunk), and
+`:cnext` / `:cprev` to jump between changes. `]c` / `[c` move between hunks
+within a file (diff mode), and `]f` / `[f` open the next / previous file.
+
+### Keys
+
+Review actions live behind a buffer-local **prefix** (default `<leader>r`, set
+`$ANNOTATE_REVIEW_PREFIX` to override) so normal editing keys stay free in the
+editable buffer:
 
 | Key | Action |
 |-----|--------|
-| `j`/`k` | Move between panel rows |
-| `Enter` / `o` | Open the file under the cursor, or toggle a directory fold |
-| `Tab` / `Shift+Tab` | Open the next / previous file (skips directories) |
-| `za` / `zo` / `zc` | Toggle / open / close the directory fold under the cursor |
-| `Space` / `v` | Toggle *viewed* on the file under the cursor |
-| `Ctrl+W l` | Focus the diff window |
+| `<leader>rc` (normal / visual) | Comment the current line / selected range |
+| `<leader>rC` | File-level comment on the current file |
+| `<leader>re` | Edit the comment under the cursor (empty deletes it) |
+| `<leader>rx` | Delete the comment under the cursor |
+| `<leader>rl` | Cycle the conventional label |
+| `<leader>rs` | Attach a code suggestion |
+| `<leader>rv` | Toggle *viewed* on the current file |
+| `<leader>rm` | Edit the overall summary |
+| `<leader>ra` | Approve and submit |
+| `<leader>rq` | Cancel (prompts if buffers are modified) |
+| `Ctrl+S` | Submit the review |
+| `g?` | Toggle a floating help window |
 
-**Diff window** (right), mirroring the built-in TUI so muscle memory transfers:
+Navigation is native vim and deliberately unmapped (`:copen`, `:cnext`/`:cprev`,
+`]c`/`[c`, `<C-w>` motions). In edit mode, comment on the new side from the right
+pane and on the old side from the left pane; a new-side comment anchors to the
+buffer row where you make it (captured at creation, so later edits above it don't
+move the anchor).
 
-| Key | Action |
-|-----|--------|
-| `c` | Comment the current line |
-| `v`/`V` then `c` | Comment the visually selected range |
-| `l` | Cycle the conventional label on the comment under the cursor |
-| `s` | Attach a code suggestion to the comment under the cursor |
-| `e` | Edit the comment under the cursor (empty deletes it) |
-| `x` | Delete the comment under the cursor |
-| `]f` / `[f` | Jump to the next / previous file |
-| `Ctrl+W h` | Focus the file panel |
+### Submitting with unsaved edits
 
-**Global** (mapped in both windows): `m` edit summary, `a` approve, `Ctrl+S`
-submit, `q` cancel, `g?` toggle a floating help window listing every keybinding.
+In edit mode, submitting (or cancelling) while review buffers have unsaved
+changes prompts **Write N modified buffer(s)? [Yes] [No] [Cancel]** so your
+direct edits are never silently lost. Files you mark viewed are sent to the agent
+under a **Files marked reviewed** heading.
 
-Comments are shown inline as virtual text with a sign in the gutter. Each diff is
-read-only and highlighted with the tree-sitter `diff` parser when it is
-installed, falling back to the regex `diff` syntax otherwise. The file panel is
-drawn entirely with standard highlight groups (`Title`, `Directory`, `Added` /
-`Removed` / `Changed`, `Visual`, `DiagnosticOk`), so it always follows your
-configured colorscheme. Files you mark viewed are sent to the agent under a
-**Files marked reviewed** heading. Requirements: Neovim ≥ 0.7 (extmarks/virtual
-text + `vim.json`); the tree-sitter `diff` parser and `nvim-web-devicons` are
-optional. This surface is diff-review-only, exactly like the built-in TUI —
+Comments are shown inline as virtual text with a sign in the gutter, tracked with
+extmarks so they move as you edit. Unified-mode diffs are highlighted with the
+tree-sitter `diff` parser when installed, falling back to the regex `diff`
+syntax. Requirements: Neovim ≥ 0.7 (extmarks/virtual text + `vim.json` + native
+diff). This surface is diff-review-only, exactly like the built-in TUI —
 HTML/markdown/folder annotation stay browser-only.
+
+> **Caveat (staged / last-commit diffs):** edit mode always opens the *working
+> tree* file on the new side, even when the reviewed diff's new side is the index
+> or `HEAD`. Editing the worktree file is the natural "fix it while reviewing"
+> action, but the right pane may then show changes outside the reviewed diff.
 
 ### Selecting a section
 
@@ -384,9 +403,9 @@ properties, etc.).
 | `src/web/page.ts` | The single-page browser review UI (vanilla HTML/CSS/JS) |
 | `src/web/browser.ts` | Cross-platform "open URL in browser" helper |
 | `src/nvim/detect.ts` | Resolves whether Neovim is the editor of choice (`$VISUAL`/`$EDITOR`/`$ANNOTATE_REVIEW_NVIM`) |
-| `src/nvim/spec.ts` | Builds the `spec.json` for the plugin and normalizes its `result.json` into a `ReviewResult` |
+| `src/nvim/spec.ts` | Builds the `spec.json` for the plugin (mode, cwd, per-file old content) and normalizes its `result.json` into a `ReviewResult` |
 | `src/nvim/launch.ts` | Hands pi's terminal to Neovim in place (`ui.stop()`/`ui.start()`), then reads back the review |
-| `src/nvim/plugin.lua` | The Neovim client plugin: renders a file-panel + diff two-pane layout, collects inline comments, summary, and viewed files, writes the result |
+| `src/nvim/plugin.lua` | The Neovim client plugin: native editable diff (local) or read-only unified diff (PR/MR) over a quickfix list, collects inline comments, summary, and viewed files, writes the result |
 | `src/html/*.ts` | HTML artifact annotation: source fetch, render, server, page, feedback |
 | `src/markdown/source.ts` | Classifies a markdown target, reads files / fetches URLs (inside-`cwd`, SSRF-guarded) |
 | `src/markdown/render.ts` | Renders markdown → sanitized, styled HTML and bridges it to the HTML annotation surface |

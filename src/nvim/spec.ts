@@ -1,6 +1,7 @@
 import {
   COMMENT_LABELS,
   type CommentLabel,
+  type DiffFile,
   type ImageAttachment,
   type LineComment,
   type ParsedDiff,
@@ -10,10 +11,26 @@ import {
 
 const LABEL_SET = new Set<string>(COMMENT_LABELS);
 
+/** How the Neovim surface renders a review (see docs/nvim-quickfix-edit-plan.md). */
+export type ReviewMode = "edit" | "unified";
+
+/**
+ * A diff file plus, in edit mode, the full old-side content the plugin needs to
+ * build the read-only left pane of a native vim diff. `oldContent` is null for
+ * binary/unreadable files (they degrade to a quickfix entry with no diff pane)
+ * and for added files (no old side).
+ */
+export interface SpecFile extends DiffFile {
+  /** Full old-side file text (edit mode only); null when unavailable. */
+  oldContent?: string | null;
+}
+
 /**
  * The payload handed to the Neovim plugin via `spec.json`. It carries just
  * enough to render the diff and title it — a JSON dump of {@link ParsedDiff}
- * plus a small header from {@link ReviewSource}. No secrets, no git handles.
+ * plus a small header from {@link ReviewSource}, the render {@link ReviewMode},
+ * and (edit mode) the repo root so the plugin can `:edit` real paths. No
+ * secrets, no git handles.
  */
 export interface ReviewSpec {
   source: {
@@ -22,10 +39,42 @@ export interface ReviewSpec {
     description?: string;
     kind: ReviewSource["kind"];
   };
-  files: ParsedDiff["files"];
+  /** "edit" = native editable diff over real files; "unified" = read-only scratch. */
+  mode: ReviewMode;
+  /** Repo root, so edit mode can open working-tree files by real path. */
+  cwd: string;
+  files: SpecFile[];
 }
 
-export function buildReviewSpec(source: ReviewSource, parsed: ParsedDiff): ReviewSpec {
+export interface BuildSpecOptions {
+  /** Render mode; defaults to "unified" (the PR/MR path, no working tree). */
+  mode?: ReviewMode;
+  /** Repo root for edit mode's real-file opens. Defaults to "". */
+  cwd?: string;
+  /** Fetch the full old-side text of a file (edit mode); null = unavailable. */
+  oldContent?: (path: string) => Promise<string | null>;
+}
+
+export async function buildReviewSpec(
+  source: ReviewSource,
+  parsed: ParsedDiff,
+  opts: BuildSpecOptions = {},
+): Promise<ReviewSpec> {
+  const mode: ReviewMode = opts.mode ?? "unified";
+  const files: SpecFile[] = [];
+  for (const file of parsed.files) {
+    let oldContent: string | null | undefined;
+    // Only fetch old-side content in edit mode, and never for added/binary
+    // files (nothing to show, keeps spec.json small).
+    if (mode === "edit" && opts.oldContent && !file.binary && file.status !== "added") {
+      try {
+        oldContent = await opts.oldContent(file.oldPath || file.path);
+      } catch {
+        oldContent = null;
+      }
+    }
+    files.push({ ...file, oldContent });
+  }
   return {
     source: {
       title: source.title,
@@ -33,7 +82,9 @@ export function buildReviewSpec(source: ReviewSource, parsed: ParsedDiff): Revie
       description: source.description,
       kind: source.kind,
     },
-    files: parsed.files,
+    mode,
+    cwd: opts.cwd ?? "",
+    files,
   };
 }
 

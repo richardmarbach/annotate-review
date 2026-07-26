@@ -10,13 +10,23 @@ import {
 import type { TUI } from "@earendil-works/pi-tui";
 import type { ParsedDiff, ReviewResult, ReviewSource } from "../types.ts";
 import { resolveNvimEditor, type NvimCommand } from "./detect.ts";
-import { buildReviewSpec, parseReviewResult } from "./spec.ts";
+import { buildReviewSpec, parseReviewResult, type ReviewMode } from "./spec.ts";
 
 const PLUGIN_PATH = join(dirname(fileURLToPath(import.meta.url)), "plugin.lua");
 
 export interface NvimReviewOptions {
   /** Explicit nvim command from `--nvim-cmd`; overrides `$EDITOR`/`$VISUAL`. */
   nvimCmd?: string;
+  /**
+   * Render mode. "edit" (local git) opens native editable diffs over real
+   * files; "unified" (PR/MR) keeps read-only scratch diffs. Defaults to
+   * "unified".
+   */
+  mode?: ReviewMode;
+  /** Repo root for edit mode's real-file opens. */
+  cwd?: string;
+  /** Fetch the full old-side text of a file (edit mode only). */
+  oldContent?: (path: string) => Promise<string | null>;
 }
 
 /**
@@ -94,16 +104,21 @@ export async function runNvimReview(
   const dir = await mkdtemp(join(tmpdir(), "annotate-review-"));
   const specPath = join(dir, "spec.json");
   const resultPath = join(dir, "result.json");
+  const mode: ReviewMode = opts.mode ?? "unified";
 
   try {
-    const spec = buildReviewSpec(source, parsed);
+    const spec = await buildReviewSpec(source, parsed, {
+      mode,
+      cwd: opts.cwd,
+      oldContent: opts.oldContent,
+    });
     await writeFile(specPath, JSON.stringify(spec), "utf8");
 
+    // Edit mode edits real files, so the user deserves swap/undo protection;
+    // unified mode is read-only scratch, so keep `-n`/`noswapfile`.
     const argv = [
       ...nvim.args,
-      "-n",
-      "--cmd",
-      "set noswapfile",
+      ...(mode === "edit" ? [] : ["-n", "--cmd", "set noswapfile"]),
       "-c",
       "lua dofile(vim.env.ANNOTATE_REVIEW_PLUGIN)",
     ];

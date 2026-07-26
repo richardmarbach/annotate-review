@@ -20,16 +20,45 @@ function source(): ReviewSource {
   return { kind: "local", title: "Uncommitted changes", diffText: DIFF };
 }
 
-test("buildReviewSpec carries the header and parsed files", () => {
+test("buildReviewSpec carries the header and parsed files", async () => {
   const parsed = parseUnifiedDiff(DIFF);
-  const spec = buildReviewSpec(source(), parsed);
+  const spec = await buildReviewSpec(source(), parsed);
   assert.equal(spec.source.title, "Uncommitted changes");
   assert.equal(spec.source.kind, "local");
+  assert.equal(spec.mode, "unified");
   assert.equal(spec.files.length, 1);
   assert.equal(spec.files[0].path, "foo.ts");
   const lines = spec.files[0].hunks[0].lines;
   assert.ok(lines.some((l) => l.kind === "add" && l.newLine === 2));
   assert.ok(lines.some((l) => l.kind === "del" && l.oldLine === 2));
+});
+
+test("buildReviewSpec edit mode round-trips mode, cwd, and old content", async () => {
+  const parsed = parseUnifiedDiff(DIFF);
+  const spec = await buildReviewSpec(source(), parsed, {
+    mode: "edit",
+    cwd: "/repo/root",
+    oldContent: async (path) => `OLD:${path}`,
+  });
+  assert.equal(spec.mode, "edit");
+  assert.equal(spec.cwd, "/repo/root");
+  assert.equal(spec.files[0].oldContent, "OLD:foo.ts");
+});
+
+test("buildReviewSpec skips old content for added and binary files", async () => {
+  const parsed = parseUnifiedDiff(DIFF);
+  parsed.files[0].status = "added";
+  let called = false;
+  const spec = await buildReviewSpec(source(), parsed, {
+    mode: "edit",
+    cwd: "/repo",
+    oldContent: async () => {
+      called = true;
+      return "nope";
+    },
+  });
+  assert.equal(called, false);
+  assert.equal(spec.files[0].oldContent, undefined);
 });
 
 test("parseReviewResult round-trips a well-formed result", () => {
