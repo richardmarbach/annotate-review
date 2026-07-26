@@ -67,6 +67,9 @@ interface Dump {
   extmarks: Record<string, number>;
   edit_diff: boolean;
   old_diff: boolean;
+  winhighlight: string;
+  difftext_fg: number | false;
+  difftext_underline: boolean;
   modified: number;
 }
 
@@ -131,13 +134,43 @@ test("edit mode builds a quickfix list of files + hunks and diffs both panes", {
     assert.equal(dump.mode, "edit");
     assert.equal(dump.title, "Uncommitted changes");
     // Header entry for the file + one hunk entry.
-    const header = dump.qf.find((q) => /M foo\.ts\s+\+2 -1/.test(q.text));
-    assert.ok(header, `expected a file header entry, got ${JSON.stringify(dump.qf)}`);
-    const hunk = dump.qf.find((q) => q.text.startsWith("@@") && q.lnum === 1);
-    assert.ok(hunk, "expected a hunk entry at newStart 1");
+    // foo.ts has a single hunk, so there is exactly one entry: it carries the
+    // file header and lands on the first *changed* line (new-side line 2,
+    // `const b = 3;`), not the hunk's leading context (line 1).
+    const fooEntries = dump.qf.filter((q) => q.bufname.endsWith("foo.ts"));
+    assert.equal(fooEntries.length, 1, `expected one entry for foo.ts, got ${JSON.stringify(dump.qf)}`);
+    assert.match(fooEntries[0].text, /M foo\.ts\s+\+2 -1/);
+    assert.equal(fooEntries[0].lnum, 2, "quickfix lands on the first changed line");
+    // No redundant whole-file entry at line 1.
+    assert.equal(dump.qf.filter((q) => q.lnum === 1 && q.bufname.endsWith("foo.ts")).length, 0);
     // Native diff mode is active in both panes.
     assert.equal(dump.edit_diff, true);
     assert.equal(dump.old_diff, true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("edit mode softens diff highlights per-window without a harsh DiffText fg", { skip: !hasNvim() }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "nvim-review-"));
+  try {
+    writeFileSync(join(dir, "foo.ts"), NEW_FOO);
+    const dumpPath = join(dir, "dump.json");
+    const resultPath = join(dir, "result.json");
+    const specPath = writeSpecFile(dir, await editSpec(dir));
+
+    const drive = `lua AnnotateReview.test_open_file('foo.ts'); AnnotateReview.test_dump('${dumpPath}'); vim.cmd('qa!')`;
+    const r = runNvim(specPath, drive, resultPath, dir);
+    assert.equal(r.status, 0, `nvim exited non-zero: ${r.stderr}`);
+
+    const dump = JSON.parse(readFileSync(dumpPath, "utf8")) as Dump;
+    // Diff groups are remapped only in our windows (global colors untouched).
+    assert.match(dump.winhighlight, /DiffText:AnnotateReviewDiffText/);
+    assert.match(dump.winhighlight, /DiffAdd:AnnotateReviewDiffAdd/);
+    // The softened DiffText carries no foreground (syntax stays legible) and
+    // marks the changed region with an underline instead of a color block.
+    assert.equal(dump.difftext_fg, false);
+    assert.equal(dump.difftext_underline, true);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -405,6 +438,11 @@ test("unified mode renders scratch diffs and a working quickfix list", { skip: !
     assert.match(text, /M src\/one\.ts\s+\+1 -0/);
     assert.match(text, /M src\/two\.ts\s+\+1 -1/);
     assert.match(text, /M README\.md/);
+    // One entry per file (all single-hunk), landing on the changed line: for
+    // src/one.ts the `+const b = 2;` row (rendered row 6), not the @@ header.
+    const oneEntries = dump.qf.filter((q) => q.bufname.endsWith("src/one.ts"));
+    assert.equal(oneEntries.length, 1);
+    assert.equal(oneEntries[0].lnum, 6);
     // The comment landed on src/one.ts's scratch buffer.
     assert.equal(dump.extmarks["src/one.ts"], 1);
   } finally {

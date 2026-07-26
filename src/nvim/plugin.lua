@@ -155,6 +155,21 @@ local function hunk_first_change(h)
   return ""
 end
 
+-- Line number of a hunk's first *changed* line on `side` ("new"/"old"), so
+-- quickfix jumps land on the change rather than the hunk's leading context.
+local function first_change_line(h, side)
+  for _, l in ipairs(h.lines or {}) do
+    if side == "old" then
+      if l.kind == "del" and l.oldLine then
+        return l.oldLine
+      end
+    elseif l.kind == "add" and l.newLine then
+      return l.newLine
+    end
+  end
+  return side == "old" and (h.oldStart or 1) or (h.newStart or 1)
+end
+
 local function abs_path(self, path)
   if path:sub(1, 1) == "/" then
     return path
@@ -191,7 +206,8 @@ local function render_file_diff(file)
   end
   for _, hunk in ipairs(file.hunks or {}) do
     local row = push(hunk.header or "@@", nil)
-    hunk_rows[#hunk_rows + 1] = { row = row, header = hunk.header or "@@", first = hunk_first_change(hunk) }
+    local hr = { row = row, change_row = nil, header = hunk.header or "@@", first = hunk_first_change(hunk) }
+    hunk_rows[#hunk_rows + 1] = hr
     for _, dl in ipairs(hunk.lines or {}) do
       local prefix = " "
       if dl.kind == "add" then
@@ -201,13 +217,17 @@ local function render_file_diff(file)
         prefix = "-"
         dels = dels + 1
       end
-      push(prefix .. (dl.content or ""), {
+      local lrow = push(prefix .. (dl.content or ""), {
         file = path,
         old = dl.oldLine,
         new = dl.newLine,
         content = dl.content or "",
       })
+      if hr.change_row == nil and (dl.kind == "add" or dl.kind == "del") then
+        hr.change_row = lrow
+      end
     end
+    hr.change_row = hr.change_row or hr.row
   end
   if #lines == 0 then
     push("No changes to review.", nil)
@@ -306,6 +326,21 @@ local function build_files(self, spec)
       end
       entry.qf_bufnr = entry.new_bufnr
       self.buf_file[entry.new_bufnr] = i
+      -- One quickfix entry per hunk, anchored at the first *changed* line. On
+      -- deleted files that line lives in the old-side buffer.
+      entry.qf_hunks = {}
+      if not binary then
+        local side = status == "deleted" and "old" or "new"
+        local hbuf = status == "deleted" and entry.old_bufnr or entry.new_bufnr
+        for _, h in ipairs(entry.hunks) do
+          entry.qf_hunks[#entry.qf_hunks + 1] = {
+            bufnr = hbuf,
+            lnum = first_change_line(h, side),
+            header = h.header or "@@",
+            first = hunk_first_change(h),
+          }
+        end
+      end
     else
       local lines, meta, adds, dels, hunk_rows = render_file_diff(file)
       entry.lines = lines
@@ -316,6 +351,15 @@ local function build_files(self, spec)
       entry.bufnr = make_diff_buffer(path, lines)
       entry.qf_bufnr = entry.bufnr
       self.buf_file[entry.bufnr] = i
+      entry.qf_hunks = {}
+      for _, hr in ipairs(hunk_rows) do
+        entry.qf_hunks[#entry.qf_hunks + 1] = {
+          bufnr = entry.bufnr,
+          lnum = hr.change_row or hr.row,
+          header = hr.header,
+          first = hr.first,
+        }
+      end
     end
     files[#files + 1] = entry
   end
@@ -329,6 +373,7 @@ local function build_files(self, spec)
         adds = 0,
         dels = 0,
         new_bufnr = make_placeholder("(no changes)", "No changes to review."),
+        qf_hunks = {},
       }
       files[1].qf_bufnr = files[1].new_bufnr
       self.buf_file[files[1].new_bufnr] = 1
@@ -344,6 +389,7 @@ local function build_files(self, spec)
         lines = lines,
         meta = {},
         hunk_rows = {},
+        qf_hunks = {},
         bufnr = make_diff_buffer("(no changes)", lines),
       }
       files[1].qf_bufnr = files[1].bufnr
@@ -372,6 +418,11 @@ end
 -- Quickfix list.
 -- ---------------------------------------------------------------------------
 
+-- Build the quickfix list: one entry per hunk, each landing on the first
+-- *changed* line. A file's first hunk carries the file header (status, path,
+-- +/- counts, viewed ✓) so single-hunk files are a single, self-describing entry
+-- with no redundant whole-file row; extra hunks are indented sub-entries. Files
+-- with no hunks (binary / empty) get one header-only entry.
 local function build_qflist(self, replace)
   local items = {}
   for _, file in ipairs(self.files) do
@@ -385,25 +436,20 @@ local function build_qflist(self, replace)
     if self.viewed[file.path] then
       head = head .. "  \u{2713}"
     end
-    items[#items + 1] = { bufnr = file.qf_bufnr, lnum = 1, col = 1, text = head }
+    local hunks = file.qf_hunks or {}
     if file.binary then
-      items[#items + 1] = { bufnr = file.qf_bufnr, lnum = 1, col = 1, text = "  (binary)" }
-    elseif self.mode == "edit" then
-      local deleted = file.status == "deleted"
-      local hbuf = deleted and file.old_bufnr or file.new_bufnr
-      for _, h in ipairs(file.hunks) do
-        local lnum = deleted and (h.oldStart or 1) or (h.newStart or 1)
-        local text = (h.header or "@@") .. "  " .. hunk_first_change(h)
-        items[#items + 1] = { bufnr = hbuf, lnum = lnum, col = 1, text = text }
-      end
+      items[#items + 1] = { bufnr = file.qf_bufnr, lnum = 1, col = 1, text = head .. "  (binary)" }
+    elseif #hunks == 0 then
+      items[#items + 1] = { bufnr = file.qf_bufnr, lnum = 1, col = 1, text = head }
     else
-      for _, h in ipairs(file.hunk_rows or {}) do
-        items[#items + 1] = {
-          bufnr = file.bufnr,
-          lnum = h.row,
-          col = 1,
-          text = h.header .. "  " .. (h.first or ""),
-        }
+      for i, h in ipairs(hunks) do
+        local text
+        if i == 1 then
+          text = head
+        else
+          text = "    " .. h.header .. "  " .. (h.first or "")
+        end
+        items[#items + 1] = { bufnr = h.bufnr, lnum = h.lnum, col = 1, text = text }
       end
     end
   end
@@ -414,6 +460,38 @@ end
 -- Windows & diff synchronization.
 -- ---------------------------------------------------------------------------
 
+-- Native diff mode fills changed lines with the Diff* groups, whose foregrounds
+-- clobber syntax colors and whose DiffText paints a harsh intra-line block —
+-- both make code hard to read. We derive softer, background-only variants
+-- (keeping each theme's diff tint but letting the syntax-highlighted text show
+-- through) and remap them per-window with `winhighlight`, so the user's global
+-- diff colors stay untouched.
+local DIFF_WINHL = table.concat({
+  "DiffAdd:AnnotateReviewDiffAdd",
+  "DiffChange:AnnotateReviewDiffChange",
+  "DiffText:AnnotateReviewDiffText",
+  "DiffDelete:AnnotateReviewDiffDelete",
+}, ",")
+
+local function setup_diff_highlights()
+  local function bg_of(name)
+    local ok, hl = pcall(api.nvim_get_hl, 0, { name = name, link = false })
+    if ok and hl and hl.bg then
+      return hl.bg
+    end
+    return nil
+  end
+  local add_bg = bg_of("DiffAdd")
+  local change_bg = bg_of("DiffChange")
+  -- Background-only (no fg) so syntax highlighting stays legible.
+  api.nvim_set_hl(0, "AnnotateReviewDiffAdd", { bg = add_bg, default = false })
+  api.nvim_set_hl(0, "AnnotateReviewDiffChange", { bg = change_bg, default = false })
+  -- Mark the changed region with an underline instead of DiffText's harsh block.
+  api.nvim_set_hl(0, "AnnotateReviewDiffText", { bg = change_bg, underline = true, default = false })
+  -- Deleted-side filler lines are already subtle; keep the theme's group.
+  api.nvim_set_hl(0, "AnnotateReviewDiffDelete", { link = "DiffDelete", default = false })
+end
+
 local function apply_diff_win_opts(w)
   if not valid_win(w) then
     return
@@ -421,6 +499,7 @@ local function apply_diff_win_opts(w)
   api.nvim_set_option_value("number", true, { win = w })
   api.nvim_set_option_value("signcolumn", "yes", { win = w })
   api.nvim_set_option_value("wrap", false, { win = w })
+  api.nvim_set_option_value("winhighlight", DIFF_WINHL, { win = w })
 end
 
 -- Recreate whichever diff pane the user may have closed. In unified mode there
@@ -536,7 +615,7 @@ local function open_file(self, i)
     local file = self.files[i]
     local target = 1
     if not file.binary and file.status ~= "deleted" and #file.hunks > 0 then
-      target = file.hunks[1].newStart or 1
+      target = first_change_line(file.hunks[1], "new")
     end
     pcall(api.nvim_win_set_cursor, self.edit_win, { target, 0 })
   else
@@ -1115,6 +1194,14 @@ function M.start(spec_path, result_path)
     vim.opt.diffopt:append("algorithm:histogram")
   end)
 
+  pcall(setup_diff_highlights)
+  -- Re-derive the softened groups if the user switches colorscheme mid-review.
+  api.nvim_create_autocmd("ColorScheme", {
+    callback = function()
+      pcall(setup_diff_highlights)
+    end,
+  })
+
   self.files = build_files(self, spec)
 
   if self.mode == "edit" then
@@ -1279,6 +1366,10 @@ function M.test_dump(path)
   local old_diff = valid_win(self.old_win)
     and api.nvim_get_option_value("diff", { win = self.old_win })
     or false
+  local winhl = valid_win(self.edit_win)
+    and api.nvim_get_option_value("winhighlight", { win = self.edit_win })
+    or ""
+  local difftext = api.nvim_get_hl(0, { name = "AnnotateReviewDiffText", link = false })
   local dump = {
     mode = self.mode,
     title = qf.title,
@@ -1288,6 +1379,9 @@ function M.test_dump(path)
     extmarks = extmarks,
     edit_diff = edit_diff,
     old_diff = old_diff,
+    winhighlight = winhl,
+    difftext_fg = difftext.fg or false,
+    difftext_underline = difftext.underline or false,
     modified = #modified_review_bufs(self),
   }
   pcall(vim.fn.writefile, { vim.json.encode(dump) }, path)

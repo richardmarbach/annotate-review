@@ -295,9 +295,12 @@ The surface renders in one of two modes, chosen by the source:
   scratch buffer per file (no local checkout is assumed).
 
 Both modes navigate with the **quickfix list** instead of a file tree: run
-`:copen` for the list (one header entry per file plus one entry per hunk), and
-`:cnext` / `:cprev` to jump between changes. `]c` / `[c` move between hunks
-within a file (diff mode), and `]f` / `[f` open the next / previous file.
+`:copen` for the list — one entry per hunk, each landing on the first *changed*
+line. A file's first hunk carries the file header (status, path, `+adds -dels`,
+and a `✓` once viewed), so a single-hunk file is a single self-describing entry
+with no redundant whole-file row; any extra hunks are indented sub-entries. Use
+`:cnext` / `:cprev` to jump between changes, `]c` / `[c` to move between hunks
+within a file (diff mode), and `]f` / `[f` to open the next / previous file.
 
 ### Keys
 
@@ -332,6 +335,12 @@ In edit mode, submitting (or cancelling) while review buffers have unsaved
 changes prompts **Write N modified buffer(s)? [Yes] [No] [Cancel]** so your
 direct edits are never silently lost. Files you mark viewed are sent to the agent
 under a **Files marked reviewed** heading.
+
+Changed lines use nvim's native diff highlighting, softened **only in the review
+windows** (via `winhighlight`, so your global diff colors are untouched): each
+theme's diff tint is kept as a background but the foreground is left to syntax
+highlighting, and the harsh intra-line `DiffText` block is replaced with an
+underline — so changed code stays readable.
 
 Comments are shown inline as virtual text with a sign in the gutter, tracked with
 extmarks so they move as you edit. Unified-mode diffs are highlighted with the
