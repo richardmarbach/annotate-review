@@ -57,9 +57,14 @@ import { startFolderReviewServer } from "./src/folder/server.ts";
 import type { FileIndex, FolderReviewResult } from "./src/folder/types.ts";
 import { openBrowser } from "./src/web/browser.ts";
 import { startReviewServer, type DiffProvider } from "./src/web/server.ts";
+import { resolveNvimEditor } from "./src/nvim/detect.ts";
+import { runNvimReview } from "./src/nvim/launch.ts";
 
 interface ParsedArgs {
   web: boolean;
+  tui: boolean;
+  nvim: boolean;
+  nvimCmd?: string;
   renderHtml: boolean;
   markdown: boolean;
   diffType?: LocalDiffType;
@@ -67,6 +72,9 @@ interface ParsedArgs {
   rest: string;
   error?: string;
 }
+
+/** Which surface drives a diff review. */
+type ReviewSurface = "tui" | "web" | "nvim";
 
 interface AnnotateLoaderLabels {
   opened: string;
@@ -108,6 +116,9 @@ const DIFF_ALIASES: Record<string, LocalDiffType> = {
 
 export function parseArgs(raw: string): ParsedArgs {
   let web = false;
+  let tui = false;
+  let nvim = false;
+  let nvimCmd: string | undefined;
   let renderHtml = false;
   let markdown = false;
   let diffType: LocalDiffType | undefined;
@@ -128,8 +139,17 @@ export function parseArgs(raw: string): ParsedArgs {
   for (let i = 0; i < tokens.length; i++) {
     const token = tokens[i];
     if (token === "--web" || token === "-w") web = true;
-    else if (token === "--tui") web = false;
-    else if (token === "--render-html") renderHtml = true;
+    else if (token === "--tui") {
+      web = false;
+      tui = true;
+    } else if (token === "--nvim" || token === "-n") nvim = true;
+    else if (token.startsWith("--nvim-cmd=")) {
+      nvimCmd = token.slice("--nvim-cmd=".length);
+      nvim = true;
+    } else if (token === "--nvim-cmd") {
+      nvimCmd = tokens[++i] ?? "";
+      nvim = true;
+    } else if (token === "--render-html") renderHtml = true;
     else if (token === "--markdown") markdown = true;
     else if (token.startsWith("--diff=")) setDiff(token.slice("--diff=".length));
     else if (token === "--diff") setDiff(tokens[++i] ?? "");
@@ -146,7 +166,27 @@ export function parseArgs(raw: string): ParsedArgs {
   // Supplying a base implies a branch comparison.
   if (base && !diffType) diffType = "branch";
 
-  return { web, renderHtml, markdown, diffType, base, rest: kept.join(" "), error };
+  // The browser and Neovim surfaces are mutually exclusive.
+  if (web && nvim) {
+    error = error ?? "Choose one review surface: --web or --nvim, not both.";
+  }
+
+  return { web, tui, nvim, nvimCmd, renderHtml, markdown, diffType, base, rest: kept.join(" "), error };
+}
+
+/**
+ * Decide which surface drives a diff review. `--web` and `--nvim` are explicit;
+ * `--tui` forces the built-in component; otherwise Neovim is the default when it
+ * is the editor of choice (`$VISUAL`/`$EDITOR` → nvim, or `$ANNOTATE_REVIEW_NVIM`).
+ */
+export function decideSurface(
+  flags: { web: boolean; tui: boolean; nvim: boolean; nvimCmd?: string },
+  env: NodeJS.ProcessEnv = process.env,
+): ReviewSurface {
+  if (flags.web) return "web";
+  if (flags.nvim) return "nvim";
+  if (flags.tui) return "tui";
+  return resolveNvimEditor(env, flags.nvimCmd) ? "nvim" : "tui";
 }
 
 /**
@@ -484,9 +524,10 @@ export default function (pi: ExtensionAPI) {
 
   pi.registerCommand("annotate-review", {
     description:
-      "Review local git changes (--diff uncommitted|staged|unstaged|last-commit|branch, --base <ref>), or a GitHub PR / GitLab MR URL, by annotating the diff and sending feedback to the agent (--web for the browser UI; --render-html <file|url> to annotate a rendered HTML artifact; --markdown <file|url> to convert HTML to markdown and annotate that)",
+      "Review local git changes (--diff uncommitted|staged|unstaged|last-commit|branch, --base <ref>), or a GitHub PR / GitLab MR URL, by annotating the diff and sending feedback to the agent (--web for the browser UI; --nvim to review in Neovim; --tui for the built-in annotator; --render-html <file|url> to annotate a rendered HTML artifact; --markdown <file|url> to convert HTML to markdown and annotate that)",
     handler: async (args, ctx) => {
-      const { web, renderHtml, markdown, diffType, base, rest, error } = parseArgs(args ?? "");
+      const { web, tui, nvim, nvimCmd, renderHtml, markdown, diffType, base, rest, error } =
+        parseArgs(args ?? "");
 
       if (error) {
         ctx.ui.notify(error, "error");
@@ -514,14 +555,16 @@ export default function (pi: ExtensionAPI) {
         return;
       }
 
-      if (!web && ctx.mode !== "tui") {
+      const surface = decideSurface({ web, tui, nvim, nvimCmd });
+
+      if (surface !== "web" && ctx.mode !== "tui") {
         ctx.ui.notify(
           "Interactive review requires the TUI. Use --web to review in a browser instead.",
           "error",
         );
         return;
       }
-      if (web && !ctx.hasUI) {
+      if (surface === "web" && !ctx.hasUI) {
         ctx.ui.notify("Web review is unavailable in this mode.", "error");
         return;
       }
@@ -640,9 +683,20 @@ export default function (pi: ExtensionAPI) {
         await applyPrScope(source, parsed);
       }
 
-      const result = web
-        ? await runWebReview(ctx, provider)
-        : await runTuiReview(ctx, source, parsed);
+      let result: ReviewResult | null;
+      if (surface === "web") {
+        result = await runWebReview(ctx, provider);
+      } else if (surface === "nvim") {
+        const outcome = await runNvimReview(ctx, source, parsed, { nvimCmd });
+        if (outcome.ok) {
+          result = outcome.result;
+        } else {
+          ctx.ui.notify(`${outcome.reason} Falling back to the built-in review.`, "info");
+          result = await runTuiReview(ctx, source, parsed);
+        }
+      } else {
+        result = await runTuiReview(ctx, source, parsed);
+      }
 
       if (!result) {
         ctx.ui.notify("Review cancelled — no feedback sent.", "info");

@@ -8,6 +8,9 @@ import { classifyTarget, isMarkdownTarget, parseArgs } from "../../index.ts";
 test("defaults to non-web with empty rest", () => {
   assert.deepEqual(parseArgs(""), {
     web: false,
+    tui: false,
+    nvim: false,
+    nvimCmd: undefined,
     renderHtml: false,
     markdown: false,
     diffType: undefined,
@@ -15,6 +18,33 @@ test("defaults to non-web with empty rest", () => {
     rest: "",
     error: undefined,
   });
+});
+
+test("detects --nvim and -n", () => {
+  assert.equal(parseArgs("--nvim").nvim, true);
+  assert.equal(parseArgs("--nvim").rest, "");
+  assert.equal(parseArgs("-n").nvim, true);
+});
+
+test("--nvim-cmd captures the command and implies the nvim surface", () => {
+  const a = parseArgs("--nvim-cmd nvim");
+  assert.equal(a.nvim, true);
+  assert.equal(a.nvimCmd, "nvim");
+  const b = parseArgs("--nvim-cmd=nvim");
+  assert.equal(b.nvim, true);
+  assert.equal(b.nvimCmd, "nvim");
+});
+
+test("--tui sets the tui flag and clears web", () => {
+  const a = parseArgs("--tui");
+  assert.equal(a.tui, true);
+  assert.equal(a.web, false);
+});
+
+test("rejects --web together with --nvim", () => {
+  const a = parseArgs("--web --nvim");
+  assert.ok(a.error);
+  assert.match(a.error!, /not both/);
 });
 
 test("detects --web and -w and strips them", () => {

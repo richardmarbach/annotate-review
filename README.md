@@ -3,8 +3,9 @@
 A small, self-contained [pi](https://github.com/earendil-works/pi) extension for
 **code review**, **HTML artifact annotation**, **markdown annotation**, and
 **folder browsing**. Pull up a diff, annotate specific lines, and send your
-feedback straight to the agent. Review in the terminal (default) or in a browser
-(`--web`). Or render a local HTML file, a markdown document, or a URL and
+feedback straight to the agent. Review in the terminal (the built-in TUI or
+**Neovim**), or in a browser (`--web`). Or render a local HTML file, a markdown
+document, or a URL and
 annotate the rendered elements directly — or point it at a directory to browse
 and annotate every markdown/HTML file one by one.
 
@@ -20,6 +21,9 @@ review, HTML/markdown annotation, and folder browsing flows.
 
 /annotate-review --web             # Review in the browser instead of the TUI
 /annotate-review --web <pr-url>    # ...works with PR/MR URLs too
+
+/annotate-review --nvim            # Review in Neovim (default when $EDITOR is nvim)
+/annotate-review --tui             # Force the built-in TUI annotator
 
 /annotate-review --diff staged     # Choose what local diff to review (see below)
 /annotate-review --branch          # Compare your branch against its base branch
@@ -50,8 +54,8 @@ Examples:
 /annotate-review ./docs/
 ```
 
-Flags: `--web` / `-w` open the browser review surface; `--tui` forces the
-terminal UI (the default); `--render-html <file|url>` switches to HTML artifact
+Flags: `--web` / `-w` open the browser review surface; `--nvim` / `-n` review in
+Neovim; `--tui` forces the built-in terminal annotator; `--render-html <file|url>` switches to HTML artifact
 annotation (always in the browser); `--markdown <file|url>` forces an `.html` /
 URL input to be converted to markdown before annotation (always in the browser).
 A `.md` / `.mdx` target is recognized automatically — no flag needed. A
@@ -202,9 +206,12 @@ annotation modes (`127.0.0.1` bind, random port, one-time token,
    - *GitHub PR* — via the `gh` CLI (`gh pr diff` / `gh pr view`).
    - *GitLab MR* — via the GitLab REST API.
 2. **Opens an interactive diff annotator**:
-   - *terminal* (default) — navigate the diff in the TUI, attach comments to
-     single lines, multi-line sections (`v` to select), or whole files, and
-     write an overall summary.
+   - *terminal* (default) — navigate the diff in the built-in TUI, attach
+     comments to single lines, multi-line sections (`v` to select), or whole
+     files, and write an overall summary.
+   - *Neovim* (`--nvim`, or automatically when your editor of choice is nvim) —
+     the same review inside Neovim, driven by a small Lua plugin (see
+     [Review in Neovim](#review-in-neovim)).
    - *browser* (`--web`) — a local-only review surface (bound to `127.0.0.1` on
      a random port, guarded by a one-time token) opens in your browser with a
      file sidebar, line numbers, click-to-comment, drag/shift-click to comment
@@ -248,6 +255,76 @@ suggestion, and `Ctrl+L` cycles the conventional label.
 | `Esc` | Clear the active selection, or cancel if none |
 
 While typing a comment: `Enter` saves, `Esc` cancels, `Ctrl+U` clears the line.
+
+## Review in Neovim
+
+When Neovim is your **editor of choice**, the default terminal review opens in
+Neovim instead of the built-in TUI. Detection follows pi's own precedence:
+`$VISUAL`, then `$EDITOR` — if either resolves to `nvim` (by basename, so a full
+path and baked-in args like `nvim -u NONE` both work), the review runs in nvim.
+Otherwise the built-in TUI is used.
+
+Surface selection (diff review only):
+
+- `--web` forces the browser; `--tui` forces the built-in annotator; `--nvim` /
+  `-n` forces Neovim. `--web` and `--nvim` together is an error.
+- With no surface flag, Neovim is chosen when it is the editor of choice, else
+  the built-in TUI.
+- `--nvim-cmd <cmd>` overrides the launch command for a single run (e.g.
+  `--nvim-cmd "nvim -u NONE"`); it implies `--nvim`.
+- `$ANNOTATE_REVIEW_NVIM` sets an explicit nvim command that wins over
+  `$EDITOR`/`$VISUAL` — useful to opt a vim-compatible setup into this surface.
+
+pi hands its terminal to Neovim in place (no server, no extra pane): the diff is
+written to a temp `spec.json`, nvim renders it, and on submit the plugin writes
+`result.json` and quits. Quitting without submitting (`:q`/`q`) is a cancel. If
+nvim can't be launched, the review falls back to the built-in TUI with a notice.
+
+The review opens as a [Diffview](https://github.com/sindrets/diffview.nvim)-style
+two-pane layout in a single tabpage: a narrow **file panel** on the left listing
+every changed file as a collapsible directory tree (with a status letter and
+`+adds -dels` counts, plus a `✓` once you mark a file reviewed), and the **diff**
+for the selected file on the right. If [`nvim-web-devicons`](https://github.com/nvim-tree/nvim-web-devicons)
+is installed it adds file-type glyphs; otherwise the panel degrades to plain
+text.
+
+**File panel** (left window):
+
+| Key | Action |
+|-----|--------|
+| `j`/`k` | Move between panel rows |
+| `Enter` / `o` | Open the file under the cursor, or toggle a directory fold |
+| `Tab` / `Shift+Tab` | Open the next / previous file (skips directories) |
+| `za` / `zo` / `zc` | Toggle / open / close the directory fold under the cursor |
+| `Space` / `v` | Toggle *viewed* on the file under the cursor |
+| `Ctrl+W l` | Focus the diff window |
+
+**Diff window** (right), mirroring the built-in TUI so muscle memory transfers:
+
+| Key | Action |
+|-----|--------|
+| `c` | Comment the current line |
+| `v`/`V` then `c` | Comment the visually selected range |
+| `l` | Cycle the conventional label on the comment under the cursor |
+| `s` | Attach a code suggestion to the comment under the cursor |
+| `e` | Edit the comment under the cursor (empty deletes it) |
+| `x` | Delete the comment under the cursor |
+| `]f` / `[f` | Jump to the next / previous file |
+| `Ctrl+W h` | Focus the file panel |
+
+**Global** (mapped in both windows): `m` edit summary, `a` approve, `Ctrl+S`
+submit, `q` cancel, `g?` toggle a floating help window listing every keybinding.
+
+Comments are shown inline as virtual text with a sign in the gutter. Each diff is
+read-only and highlighted with the tree-sitter `diff` parser when it is
+installed, falling back to the regex `diff` syntax otherwise. The file panel is
+drawn entirely with standard highlight groups (`Title`, `Directory`, `Added` /
+`Removed` / `Changed`, `Visual`, `DiagnosticOk`), so it always follows your
+configured colorscheme. Files you mark viewed are sent to the agent under a
+**Files marked reviewed** heading. Requirements: Neovim ≥ 0.7 (extmarks/virtual
+text + `vim.json`); the tree-sitter `diff` parser and `nvim-web-devicons` are
+optional. This surface is diff-review-only, exactly like the built-in TUI —
+HTML/markdown/folder annotation stay browser-only.
 
 ### Selecting a section
 
@@ -306,6 +383,10 @@ properties, etc.).
 | `src/web/server.ts` | Local HTTP server (token-guarded) that serves the review and collects feedback |
 | `src/web/page.ts` | The single-page browser review UI (vanilla HTML/CSS/JS) |
 | `src/web/browser.ts` | Cross-platform "open URL in browser" helper |
+| `src/nvim/detect.ts` | Resolves whether Neovim is the editor of choice (`$VISUAL`/`$EDITOR`/`$ANNOTATE_REVIEW_NVIM`) |
+| `src/nvim/spec.ts` | Builds the `spec.json` for the plugin and normalizes its `result.json` into a `ReviewResult` |
+| `src/nvim/launch.ts` | Hands pi's terminal to Neovim in place (`ui.stop()`/`ui.start()`), then reads back the review |
+| `src/nvim/plugin.lua` | The Neovim client plugin: renders a file-panel + diff two-pane layout, collects inline comments, summary, and viewed files, writes the result |
 | `src/html/*.ts` | HTML artifact annotation: source fetch, render, server, page, feedback |
 | `src/markdown/source.ts` | Classifies a markdown target, reads files / fetches URLs (inside-`cwd`, SSRF-guarded) |
 | `src/markdown/render.ts` | Renders markdown → sanitized, styled HTML and bridges it to the HTML annotation surface |
