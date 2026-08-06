@@ -323,6 +323,24 @@ editable buffer:
 | `Ctrl+S` | Submit the review |
 | `g?` | Toggle a floating help window |
 
+### Writing comments
+
+Text entry (comments, code suggestions, the overall summary) happens in a
+**floating scratch buffer**, not a single-line prompt — so it is a real buffer you
+type and edit in with all your normal motions, plugins, and undo, and comments can
+span as many lines as you like. A new comment opens in insert mode; editing an
+existing one opens in normal mode with the current text.
+
+| Key | Action |
+|-----|--------|
+| `Enter` (normal mode) | Submit the text |
+| `Ctrl+S` (normal / insert) | Submit the text |
+| `q` / `Ctrl+C` (normal mode) | Cancel without saving |
+
+Closing the float any other way (`:q`, `<C-w>c`) also cancels. Submitting an empty
+buffer from `<leader>re` deletes the comment; an empty new comment is simply
+dropped.
+
 Navigation is native vim and deliberately unmapped (`:copen`, `:cnext`/`:cprev`,
 `]c`/`[c`, `<C-w>` motions). In edit mode, comment on the new side from the right
 pane and on the old side from the left pane; a new-side comment anchors to the
@@ -414,7 +432,7 @@ properties, etc.).
 | `src/nvim/detect.ts` | Resolves whether Neovim is the editor of choice (`$VISUAL`/`$EDITOR`/`$ANNOTATE_REVIEW_NVIM`) |
 | `src/nvim/spec.ts` | Builds the `spec.json` for the plugin (mode, cwd, per-file old content) and normalizes its `result.json` into a `ReviewResult` |
 | `src/nvim/launch.ts` | Hands pi's terminal to Neovim in place (`ui.stop()`/`ui.start()`), then reads back the review |
-| `src/nvim/plugin.lua` | The Neovim client plugin: native editable diff (local) or read-only unified diff (PR/MR) over a quickfix list, collects inline comments, summary, and viewed files, writes the result |
+| `src/nvim/plugin.lua` | The Neovim client plugin: native editable diff (local) or read-only unified diff (PR/MR) over a quickfix list, collects inline comments (written in a floating scratch buffer), summary, and viewed files, writes the result |
 | `src/html/*.ts` | HTML artifact annotation: source fetch, render, server, page, feedback |
 | `src/markdown/source.ts` | Classifies a markdown target, reads files / fetches URLs (inside-`cwd`, SSRF-guarded) |
 | `src/markdown/render.ts` | Renders markdown → sanitized, styled HTML and bridges it to the HTML annotation surface |

@@ -88,6 +88,7 @@ function runNvim(
   drive: string,
   resultPath: string,
   cwd?: string,
+  extraEnv: Record<string, string> = {},
 ): ReturnType<typeof spawnSync> {
   return spawnSync(
     "nvim",
@@ -99,6 +100,7 @@ function runNvim(
         ANNOTATE_REVIEW_PLUGIN: PLUGIN,
         ANNOTATE_REVIEW_SPEC: specPath,
         ANNOTATE_REVIEW_RESULT: resultPath,
+        ...extraEnv,
       },
       encoding: "utf8",
       timeout: 20_000,
@@ -331,6 +333,41 @@ test("edit mode marks files viewed and formats cross-surface", { skip: !hasNvim(
   }
 });
 
+test("edit mode survives a null oldContent in the spec", { skip: !hasNvim() }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "nvim-review-"));
+  try {
+    writeFileSync(join(dir, "foo.ts"), NEW_FOO);
+    const dumpPath = join(dir, "dump.json");
+    const resultPath = join(dir, "result.json");
+    // A failed old-side read serializes as `"oldContent": null`, which
+    // vim.json decodes to the truthy vim.NIL sentinel.
+    const spec = await buildReviewSpec(source(), parseUnifiedDiff(DIFF), {
+      mode: "edit",
+      cwd: dir,
+      oldContent: async () => {
+        throw new Error("fatal: path does not exist in HEAD");
+      },
+    });
+    assert.equal(spec.files[0].oldContent, null);
+    assert.match(JSON.stringify(spec), /"oldContent":null/);
+    const specPath = writeSpecFile(dir, spec);
+
+    const drive =
+      "lua AnnotateReview.test_open_file('foo.ts'); " +
+      "AnnotateReview.test_add_comment('foo.ts', 2, 2, 'old', 'still works'); " +
+      `AnnotateReview.test_dump('${dumpPath}'); vim.cmd('qa!')`;
+    const r = runNvim(specPath, drive, resultPath, dir);
+    assert.equal(r.status, 0, `nvim exited non-zero: ${r.stderr}`);
+
+    const dump = JSON.parse(readFileSync(dumpPath, "utf8")) as Dump;
+    assert.equal(dump.current, "foo.ts");
+    assert.equal(dump.old_diff, true, "old pane still opens (empty)");
+    assert.equal(dump.comment_count, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("edit mode handles added, deleted, and binary files without crashing", { skip: !hasNvim() }, async () => {
   const dir = mkdtempSync(join(tmpdir(), "nvim-review-"));
   try {
@@ -492,6 +529,174 @@ test("quit-without-submit leaves no result (a cancel)", { skip: !hasNvim() }, as
     const r = runNvim(specPath, "qa!", resultPath, dir);
     assert.equal(r.status, 0, `nvim exited non-zero: ${r.stderr}`);
     assert.throws(() => readFileSync(resultPath, "utf8"), /ENOENT/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("comments are written in a floating scratch buffer, submitted from normal mode", { skip: !hasNvim() }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "nvim-review-"));
+  try {
+    writeFileSync(join(dir, "foo.ts"), NEW_FOO);
+    const editorPath = join(dir, "editor.json");
+    const resultPath = join(dir, "result.json");
+    const specPath = writeSpecFile(dir, await editSpec(dir));
+
+    // <leader>rc on new-side line 2 opens a modifiable float; typing multiple
+    // lines and pressing <CR> in normal mode submits the comment.
+    const drive =
+      "lua AnnotateReview.test_comment('foo.ts', 2); " +
+      "local buf = AnnotateReview.editor_buf; " +
+      "local cfg = vim.api.nvim_win_get_config(AnnotateReview.editor_win); " +
+      "vim.fn.writefile({ vim.json.encode({ relative = cfg.relative, " +
+      "modifiable = vim.api.nvim_get_option_value('modifiable', { buf = buf }), " +
+      `title = cfg.title and cfg.title[1] and cfg.title[1][1] or '' }) }, '${editorPath}'); ` +
+      "AnnotateReview.test_editor_feed('<Esc>'); " +
+      "AnnotateReview.test_editor_type({ 'first line', '', 'second line' }); " +
+      "AnnotateReview.test_editor_feed('<CR>'); " +
+      "AnnotateReview.submit(false)";
+    const r = runNvim(specPath, drive, resultPath, dir);
+    assert.equal(r.status, 0, `nvim exited non-zero: ${r.stderr}`);
+
+    const editor = JSON.parse(readFileSync(editorPath, "utf8")) as {
+      relative: string;
+      modifiable: boolean;
+      title: string;
+    };
+    assert.equal(editor.relative, "editor", "comment entry is a floating window");
+    assert.equal(editor.modifiable, true, "the comment buffer is freely editable");
+    assert.match(editor.title, /Comment/);
+    assert.match(editor.title, /<CR> submit/);
+
+    const result = parseReviewResult(readFileSync(resultPath, "utf8"));
+    assert.ok(result);
+    assert.equal(result!.comments.length, 1);
+    assert.equal(result!.comments[0].body, "first line\n\nsecond line");
+    assert.equal(result!.comments[0].line, 2);
+    assert.equal(result!.comments[0].side, "new");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the visual-mode comment keymap opens the float for a range", { skip: !hasNvim() }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "nvim-review-"));
+  try {
+    writeFileSync(join(dir, "foo.ts"), NEW_FOO);
+    const resultPath = join(dir, "result.json");
+    const specPath = writeSpecFile(dir, await editSpec(dir));
+
+    // Select new-side lines 2..3 and hit the real `,rc` mapping.
+    const feed = (keys: string) =>
+      `vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('${keys}', true, false, true), 'x', false); `;
+    const drive =
+      "lua AnnotateReview.test_open_file('foo.ts'); " +
+      "vim.api.nvim_set_current_win(AnnotateReview.edit_win); " +
+      "vim.api.nvim_win_set_cursor(AnnotateReview.edit_win, { 2, 0 }); " +
+      feed("Vj") +
+      feed(",rc") +
+      "assert(AnnotateReview.editor_win, 'comment float did not open'); " +
+      "AnnotateReview.test_editor_feed('<Esc>'); " +
+      "AnnotateReview.test_editor_type({ 'ranged note', 'second line' }); " +
+      "AnnotateReview.test_editor_feed('<CR>'); " +
+      "AnnotateReview.submit(false)";
+    const r = runNvim(specPath, drive, resultPath, dir, { ANNOTATE_REVIEW_PREFIX: ",r" });
+    assert.equal(r.status, 0, `nvim exited non-zero: ${r.stderr}`);
+
+    const result = parseReviewResult(readFileSync(resultPath, "utf8"));
+    assert.ok(result);
+    assert.equal(result!.comments.length, 1);
+    const c = result!.comments[0];
+    assert.equal(c.line, 2);
+    assert.equal(c.endLine, 3);
+    assert.equal(c.lineContent, "const b = 3;\nconst c = 4;");
+    assert.equal(c.body, "ranged note\nsecond line");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("cancelling the comment float keeps no comment; q closes it", { skip: !hasNvim() }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "nvim-review-"));
+  try {
+    writeFileSync(join(dir, "foo.ts"), NEW_FOO);
+    const dumpPath = join(dir, "dump.json");
+    const resultPath = join(dir, "result.json");
+    const specPath = writeSpecFile(dir, await editSpec(dir));
+
+    const drive =
+      "lua AnnotateReview.test_comment('foo.ts', 2); " +
+      "AnnotateReview.test_editor_feed('<Esc>'); " +
+      "AnnotateReview.test_editor_type({ 'discard me' }); " +
+      "AnnotateReview.test_editor_feed('q'); " +
+      `AnnotateReview.test_dump('${dumpPath}'); vim.cmd('qa!')`;
+    const r = runNvim(specPath, drive, resultPath, dir);
+    assert.equal(r.status, 0, `nvim exited non-zero: ${r.stderr}`);
+
+    const dump = JSON.parse(readFileSync(dumpPath, "utf8")) as Dump;
+    assert.equal(dump.comment_count, 0, "cancel adds no comment");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the float edits an existing comment body, suggestion, and the summary", { skip: !hasNvim() }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "nvim-review-"));
+  try {
+    writeFileSync(join(dir, "foo.ts"), NEW_FOO);
+    const resultPath = join(dir, "result.json");
+    const specPath = writeSpecFile(dir, await editSpec(dir));
+
+    const drive =
+      "lua AnnotateReview.test_add_comment('foo.ts', 2, 2, 'new', 'original'); " +
+      "vim.api.nvim_win_set_cursor(AnnotateReview.edit_win, { 2, 0 }); " +
+      "AnnotateReview.test_edit_comment(); " +
+      "AnnotateReview.test_editor_type({ 'rewritten', 'over two lines' }); " +
+      "AnnotateReview.test_editor_feed('<CR>'); " +
+      "AnnotateReview.test_edit_suggestion(); " +
+      "AnnotateReview.test_editor_feed('<Esc>'); " +
+      "AnnotateReview.test_editor_type({ 'const b = 3;', 'const c = 4;' }); " +
+      "AnnotateReview.test_editor_feed('<CR>'); " +
+      "AnnotateReview.test_edit_summary(); " +
+      "AnnotateReview.test_editor_feed('<Esc>'); " +
+      "AnnotateReview.test_editor_type({ 'line one', 'line two' }); " +
+      "AnnotateReview.test_editor_feed('<CR>'); " +
+      "AnnotateReview.submit(false)";
+    const r = runNvim(specPath, drive, resultPath, dir);
+    assert.equal(r.status, 0, `nvim exited non-zero: ${r.stderr}`);
+
+    const result = parseReviewResult(readFileSync(resultPath, "utf8"));
+    assert.ok(result);
+    assert.equal(result!.comments.length, 1);
+    assert.equal(result!.comments[0].body, "rewritten\nover two lines");
+    assert.equal(result!.comments[0].suggestion, "const b = 3;\nconst c = 4;");
+    assert.equal(result!.summary, "line one\nline two");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("submitting an empty edit float deletes the comment", { skip: !hasNvim() }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "nvim-review-"));
+  try {
+    writeFileSync(join(dir, "foo.ts"), NEW_FOO);
+    const dumpPath = join(dir, "dump.json");
+    const resultPath = join(dir, "result.json");
+    const specPath = writeSpecFile(dir, await editSpec(dir));
+
+    const drive =
+      "lua AnnotateReview.test_add_comment('foo.ts', 2, 2, 'new', 'original'); " +
+      "vim.api.nvim_win_set_cursor(AnnotateReview.edit_win, { 2, 0 }); " +
+      "AnnotateReview.test_edit_comment(); " +
+      "AnnotateReview.test_editor_type({ '' }); " +
+      "AnnotateReview.test_editor_feed('<CR>'); " +
+      `AnnotateReview.test_dump('${dumpPath}'); vim.cmd('qa!')`;
+    const r = runNvim(specPath, drive, resultPath, dir);
+    assert.equal(r.status, 0, `nvim exited non-zero: ${r.stderr}`);
+
+    const dump = JSON.parse(readFileSync(dumpPath, "utf8")) as Dump;
+    assert.equal(dump.comment_count, 0, "empty body deletes the comment");
+    assert.equal(dump.extmarks["foo.ts"], 0, "and clears its extmark");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

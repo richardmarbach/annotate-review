@@ -14,7 +14,9 @@
 --
 -- Review actions (comment/label/suggest/summary/viewed/approve/submit) live
 -- behind a buffer-local prefix (default `<leader>r`) so normal editing keys stay
--- free in edit mode. On submit it writes a ReviewResult to
+-- free in edit mode. Text entry (comment body, suggestion, summary) happens in a
+-- floating scratch buffer that is edited like any other buffer and submitted from
+-- normal mode with `<CR>` (see open_editor). On submit it writes a ReviewResult to
 -- `$ANNOTATE_REVIEW_RESULT` before quitting; quitting without submitting leaves
 -- the result file absent, which pi reads as a cancel.
 --
@@ -37,6 +39,9 @@ local M = {
   result_path = nil,
   ns = nil, -- comment extmark namespace
   help_win = nil,
+  editor = nil, -- open text-entry float (see open_editor)
+  editor_win = nil,
+  editor_buf = nil,
   edit_win = nil, -- new/right pane (edit mode) or the diff window (unified)
   old_win = nil, -- old/left pane (edit mode only)
   empty_buf = nil, -- shared empty scratch for added-file old panes
@@ -51,6 +56,24 @@ local M = {
   _force_confirm = nil, -- test seam: forces the dirty-buffer confirm choice
 }
 
+-- vim.json decodes JSON null to the vim.NIL sentinel (a userdata), which is
+-- truthy in Lua and so slips through every `x or default` guard downstream (the
+-- spec carries `"oldContent": null` whenever the old side could not be read).
+-- Drop those keys at the boundary so absent and null read the same.
+local function strip_json_nulls(v)
+  if type(v) ~= "table" then
+    return v
+  end
+  for k, item in pairs(v) do
+    if item == vim.NIL then
+      v[k] = nil
+    else
+      strip_json_nulls(item)
+    end
+  end
+  return v
+end
+
 local function read_json(path)
   local ok, lines = pcall(vim.fn.readfile, path)
   if not ok or not lines then
@@ -61,7 +84,7 @@ local function read_json(path)
   if not decoded_ok then
     return nil
   end
-  return decoded
+  return strip_json_nulls(decoded)
 end
 
 local function notify(msg)
@@ -90,7 +113,9 @@ end
 -- Split file text into buffer lines, dropping a single trailing newline so we
 -- don't render a spurious blank last line.
 local function to_lines(s)
-  s = s or ""
+  if type(s) ~= "string" then
+    s = ""
+  end
   if s:sub(-1) == "\n" then
     s = s:sub(1, -2)
   end
@@ -644,6 +669,112 @@ local function goto_file(self, delta)
 end
 
 -- ---------------------------------------------------------------------------
+-- Text entry: a floating scratch buffer instead of a single-line prompt, so
+-- comments / suggestions / the summary are edited with normal vim motions and
+-- can span multiple lines. Submitted from normal mode.
+-- ---------------------------------------------------------------------------
+
+local function close_editor(self)
+  local ed = self.editor
+  self.editor = nil
+  self.editor_win = nil
+  self.editor_buf = nil
+  if not ed then
+    return
+  end
+  if valid_win(ed.win) then
+    pcall(api.nvim_win_close, ed.win, true)
+  end
+  if valid_win(ed.from_win) then
+    pcall(api.nvim_set_current_win, ed.from_win)
+  end
+end
+
+-- Drop trailing blank space but keep leading indentation (suggestions are code).
+local function trim_trailing(s)
+  return (s:gsub("%s+$", ""))
+end
+
+-- opts: { title, text, insert, filetype, width }. `on_accept` receives the
+-- buffer text; it is not called when the editor is cancelled.
+local function open_editor(self, opts, on_accept)
+  if self.editor then
+    if valid_win(self.editor.win) then
+      api.nvim_set_current_win(self.editor.win)
+    end
+    return
+  end
+  local lines = vim.split(opts.text or "", "\n", { plain = true })
+  local buf = api.nvim_create_buf(false, true)
+  api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+  api.nvim_set_option_value("bufhidden", "wipe", { buf = buf })
+  api.nvim_set_option_value("filetype", opts.filetype or "markdown", { buf = buf })
+  local w = math.min(72, math.max(vim.o.columns - 4, 20))
+  local h = math.min(math.max(#lines, 8), math.max(vim.o.lines - 6, 3))
+  local from_win = api.nvim_get_current_win()
+  local win = api.nvim_open_win(buf, true, {
+    relative = "editor",
+    width = w,
+    height = h,
+    row = math.floor((vim.o.lines - h) / 2),
+    col = math.floor((vim.o.columns - w) / 2),
+    style = "minimal",
+    border = "rounded",
+    title = " " .. (opts.title or "Text") .. "  \u{2014}  <CR> submit  q cancel ",
+    title_pos = "center",
+  })
+  local ed = { win = win, buf = buf, from_win = from_win }
+  self.editor = ed
+  self.editor_win = win
+  self.editor_buf = buf
+  api.nvim_set_option_value("wrap", true, { win = win })
+  api.nvim_set_option_value("linebreak", true, { win = win })
+
+  local function finish(accepted)
+    if self.editor ~= ed then
+      return
+    end
+    local text
+    if accepted and valid_buf(buf) then
+      text = trim_trailing(table.concat(api.nvim_buf_get_lines(buf, 0, -1, false), "\n"))
+    end
+    close_editor(self)
+    if accepted then
+      on_accept(text or "")
+    end
+  end
+  ed.accept = function()
+    finish(true)
+  end
+  ed.cancel = function()
+    finish(false)
+  end
+
+  local function map(mode, lhs, fn)
+    vim.keymap.set(mode, lhs, fn, { buffer = buf, nowait = true, silent = true })
+  end
+  map("n", "<CR>", ed.accept)
+  map({ "n", "i" }, "<C-s>", ed.accept)
+  map("n", "q", ed.cancel)
+  map("n", "<C-c>", ed.cancel)
+
+  -- `:q` / any other close of the float is a cancel, not a lost callback.
+  api.nvim_create_autocmd("WinClosed", {
+    pattern = tostring(win),
+    once = true,
+    callback = function()
+      finish(false)
+    end,
+  })
+
+  local last = #lines
+  pcall(api.nvim_win_set_cursor, win, { last, #(lines[last] or "") })
+  if opts.insert then
+    vim.cmd("startinsert!")
+  end
+end
+
+-- ---------------------------------------------------------------------------
 -- Comments.
 -- ---------------------------------------------------------------------------
 
@@ -771,8 +902,8 @@ end
 
 local function add_comment(self, first, last, file_level)
   local anchor = capture_anchor(self, first, last, file_level)
-  vim.ui.input({ prompt = "Comment: " }, function(input)
-    if not input or input == "" then
+  open_editor(self, { title = "Comment", insert = true }, function(input)
+    if vim.trim(input) == "" then
       return
     end
     local c = {
@@ -802,7 +933,7 @@ local function comment_visual(self)
   local b = vim.fn.getpos(".")[2]
   local first = math.min(a, b)
   local last = math.max(a, b)
-  api.nvim_feedkeys(api.nvim_replace_termcodes("<Esc>", true, false, true), "n", false)
+  api.nvim_feedkeys(api.nvim_replace_termcodes("<Esc>", true, false, true), "x", false)
   add_comment(self, first, last, false)
 end
 
@@ -817,17 +948,16 @@ local function edit_comment(self)
     notify("no comment on this line")
     return
   end
-  vim.ui.input({ prompt = "Comment: ", default = c.body }, function(input)
-    if input == nil then
-      return
-    end
-    if input == "" then
-      local idx = find_comment_at_cursor(self)
-      if idx then
-        local removed = table.remove(self.comments, idx)
-        if removed.extmark_id then
-          pcall(api.nvim_buf_del_extmark, removed.bufnr, self.ns, removed.extmark_id)
+  open_editor(self, { title = "Edit comment", text = c.body }, function(input)
+    if vim.trim(input) == "" then
+      for i, other in ipairs(self.comments) do
+        if other == c then
+          table.remove(self.comments, i)
+          break
         end
+      end
+      if c.extmark_id then
+        pcall(api.nvim_buf_del_extmark, c.bufnr, self.ns, c.extmark_id)
       end
     else
       c.body = input
@@ -876,20 +1006,18 @@ local function edit_suggestion(self)
     notify("place the cursor on a commented line to attach a suggestion")
     return
   end
-  vim.ui.input({ prompt = "Suggested change: ", default = c.suggestion or "" }, function(input)
-    if input == nil then
-      return
+  open_editor(
+    self,
+    { title = "Suggested change", text = c.suggestion or "", insert = (c.suggestion or "") == "", filetype = "" },
+    function(input)
+      c.suggestion = vim.trim(input) ~= "" and input or nil
+      set_comment_extmark(self, c)
     end
-    c.suggestion = input ~= "" and input or nil
-    set_comment_extmark(self, c)
-  end)
+  )
 end
 
 local function edit_summary(self)
-  vim.ui.input({ prompt = "Overall summary: ", default = self.summary }, function(input)
-    if input == nil then
-      return
-    end
+  open_editor(self, { title = "Overall summary", text = self.summary, insert = (self.summary or "") == "" }, function(input)
     self.summary = input
   end)
 end
@@ -1036,12 +1164,21 @@ local function help_sections(self)
       "Review actions",
       {
         { p .. "c", "Comment the current line / visual selection" },
+        { "", "(opens a scratch float: <CR> submits, q cancels)" },
         { p .. "C", "File-level comment on the current file" },
         { p .. "e", "Edit the comment under cursor (empty deletes)" },
         { p .. "x", "Delete the comment under cursor" },
         { p .. "l", "Cycle the conventional label" },
         { p .. "s", "Attach a code suggestion" },
         { p .. "v", "Toggle viewed on the current file" },
+      },
+    },
+    {
+      "Text entry float (comment / suggestion / summary)",
+      {
+        { "<CR>", "Submit the text (normal mode)" },
+        { "<C-s>", "Submit the text (normal or insert mode)" },
+        { "q / <C-c>", "Cancel without saving the text" },
       },
     },
     {
@@ -1278,6 +1415,49 @@ end
 
 function M.test_show_help()
   show_help(M)
+end
+
+-- Open the real comment editor float on a row of the current file.
+function M.test_comment(file_sel, row, file_level)
+  local idx = resolve_index(M, file_sel)
+  if not idx then
+    return
+  end
+  open_file(M, idx)
+  if valid_win(M.edit_win) then
+    api.nvim_set_current_win(M.edit_win)
+    pcall(api.nvim_win_set_cursor, M.edit_win, { row, 0 })
+  end
+  if file_level then
+    comment_file(M)
+  else
+    comment_normal(M)
+  end
+end
+
+function M.test_edit_comment()
+  edit_comment(M)
+end
+
+function M.test_edit_suggestion()
+  edit_suggestion(M)
+end
+
+function M.test_edit_summary()
+  edit_summary(M)
+end
+
+-- Type into the open editor float and press a key in normal mode (e.g. <CR>).
+function M.test_editor_type(lines)
+  if not M.editor_buf then
+    return
+  end
+  api.nvim_buf_set_lines(M.editor_buf, 0, -1, false, lines)
+end
+
+function M.test_editor_feed(key)
+  local keys = api.nvim_replace_termcodes(key, true, false, true)
+  api.nvim_feedkeys(keys, "x", false)
 end
 
 -- Add a comment directly. `first`==0 makes a file-level comment. `side` picks
