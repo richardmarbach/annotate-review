@@ -56,6 +56,10 @@ export function parseUnifiedDiff(text: string): ParsedDiff {
   let hunk: DiffHunk | null = null;
   let oldLine = 0;
   let newLine = 0;
+  // Body lines still owed by the current hunk header. While non-zero, a line
+  // like "--- foo" is a deleted "-- foo", not a file header.
+  let oldRemaining = 0;
+  let newRemaining = 0;
 
   const pushFile = () => {
     if (current) {
@@ -68,9 +72,11 @@ export function parseUnifiedDiff(text: string): ParsedDiff {
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
+    const inHunkBody: boolean = hunk !== null && (oldRemaining > 0 || newRemaining > 0);
 
     if (line.startsWith("diff --git ")) {
       pushFile();
+      oldRemaining = newRemaining = 0;
       current = newFile();
       // diff --git a/old b/new — paths may be quoted/contain spaces.
       const m = line.match(/^diff --git (.+) (.+)$/);
@@ -82,6 +88,7 @@ export function parseUnifiedDiff(text: string): ParsedDiff {
     }
 
     if (!current) {
+      oldRemaining = newRemaining = 0;
       // Tolerate a bare diff with no "diff --git" header (e.g. git diff --no-index).
       if (line.startsWith("--- ")) {
         current = newFile();
@@ -90,40 +97,42 @@ export function parseUnifiedDiff(text: string): ParsedDiff {
       }
     }
 
-    if (line.startsWith("new file mode")) {
-      current.status = "added";
-      continue;
-    }
-    if (line.startsWith("deleted file mode")) {
-      current.status = "deleted";
-      continue;
-    }
-    if (line.startsWith("rename from ")) {
-      current.status = "renamed";
-      current.oldPath = unquote(line.slice("rename from ".length));
-      continue;
-    }
-    if (line.startsWith("rename to ")) {
-      current.status = "renamed";
-      current.newPath = unquote(line.slice("rename to ".length));
-      continue;
-    }
-    if (line.startsWith("Binary files") || line.startsWith("GIT binary patch")) {
-      current.binary = true;
-      continue;
-    }
-    if (line.startsWith("--- ")) {
-      const p = unquote(line.slice(4).trim());
-      if (p !== "/dev/null") current.oldPath = stripPrefix(p);
-      continue;
-    }
-    if (line.startsWith("+++ ")) {
-      const p = unquote(line.slice(4).trim());
-      if (p !== "/dev/null") current.newPath = stripPrefix(p);
-      continue;
+    if (!inHunkBody) {
+      if (line.startsWith("new file mode")) {
+        current.status = "added";
+        continue;
+      }
+      if (line.startsWith("deleted file mode")) {
+        current.status = "deleted";
+        continue;
+      }
+      if (line.startsWith("rename from ")) {
+        current.status = "renamed";
+        current.oldPath = unquote(line.slice("rename from ".length));
+        continue;
+      }
+      if (line.startsWith("rename to ")) {
+        current.status = "renamed";
+        current.newPath = unquote(line.slice("rename to ".length));
+        continue;
+      }
+      if (line.startsWith("Binary files") || line.startsWith("GIT binary patch")) {
+        current.binary = true;
+        continue;
+      }
+      if (line.startsWith("--- ")) {
+        const p = unquote(line.slice(4).trim());
+        if (p !== "/dev/null") current.oldPath = stripPrefix(p);
+        continue;
+      }
+      if (line.startsWith("+++ ")) {
+        const p = unquote(line.slice(4).trim());
+        if (p !== "/dev/null") current.newPath = stripPrefix(p);
+        continue;
+      }
     }
 
-    const hm = line.match(HUNK_RE);
+    const hm: RegExpMatchArray | null = inHunkBody ? null : line.match(HUNK_RE);
     if (hm) {
       oldLine = parseInt(hm[1], 10);
       newLine = parseInt(hm[3], 10);
@@ -135,6 +144,8 @@ export function parseUnifiedDiff(text: string): ParsedDiff {
         newCount: hm[4] ? parseInt(hm[4], 10) : 1,
         lines: [],
       };
+      oldRemaining = hunk.oldCount;
+      newRemaining = hunk.newCount;
       current.hunks.push(hunk);
       continue;
     }
@@ -152,21 +163,27 @@ export function parseUnifiedDiff(text: string): ParsedDiff {
       const dl: DiffLine = { kind: "add", content, newLine };
       hunk.lines.push(dl);
       newLine++;
+      newRemaining--;
     } else if (marker === "-") {
       const dl: DiffLine = { kind: "del", content, oldLine };
       hunk.lines.push(dl);
       oldLine++;
+      oldRemaining--;
     } else if (marker === " ") {
       const dl: DiffLine = { kind: "context", content, oldLine, newLine };
       hunk.lines.push(dl);
       oldLine++;
       newLine++;
+      oldRemaining--;
+      newRemaining--;
     } else if (line === "") {
       // Blank line inside a hunk represents an empty context line.
       const dl: DiffLine = { kind: "context", content: "", oldLine, newLine };
       hunk.lines.push(dl);
       oldLine++;
       newLine++;
+      oldRemaining--;
+      newRemaining--;
     }
     // Anything else (e.g. trailing metadata) is ignored.
   }

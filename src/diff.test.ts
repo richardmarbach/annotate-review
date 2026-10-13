@@ -47,6 +47,43 @@ test("parses a simple modification with line numbers", () => {
   assert.equal(removed, 1);
 });
 
+test("treats '--- '/'+++ ' lines inside a hunk as body, not file headers", () => {
+  const diff = [
+    "diff --git a/plugin.lua b/plugin.lua",
+    "--- a/plugin.lua",
+    "+++ b/plugin.lua",
+    "@@ -1,4 +1,4 @@",
+    " local a = 1",
+    "--- removed comment",
+    "+++ added increment",
+    " local b = 2",
+    " local c = 3",
+    "diff --git a/next.ts b/next.ts",
+    "--- a/next.ts",
+    "+++ b/next.ts",
+    "@@ -1 +1 @@",
+    "-x",
+    "+y",
+  ].join("\n");
+  const { files } = parseUnifiedDiff(diff);
+  assert.equal(files.length, 2);
+  const [lua, next] = files;
+  assert.equal(lua.oldPath, "plugin.lua");
+  assert.equal(lua.newPath, "plugin.lua");
+  assert.deepEqual(
+    lua.hunks[0].lines.map((l) => [l.kind, l.content, l.oldLine, l.newLine]),
+    [
+      ["context", "local a = 1", 1, 1],
+      ["del", "-- removed comment", 2, undefined],
+      ["add", "++ added increment", undefined, 2],
+      ["context", "local b = 2", 3, 3],
+      ["context", "local c = 3", 4, 4],
+    ],
+  );
+  assert.equal(next.oldPath, "next.ts");
+  assert.equal(next.hunks[0].lines.length, 2);
+});
+
 test("detects added and deleted files", () => {
   const diff = [
     "diff --git a/new.txt b/new.txt",
