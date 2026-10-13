@@ -254,6 +254,17 @@ export function resolvePrSwitchTarget(
   return { error: "Provide an MR url or number." };
 }
 
+/**
+ * The work tree's top-level directory for `cwd`, or `cwd` itself when it is not
+ * inside a repo. Git reports diff paths relative to this root, so every local
+ * read/stage/open must resolve against it rather than a subdirectory cwd.
+ */
+export async function resolveRepoRoot(exec: Exec, cwd: string): Promise<string> {
+  const r = await exec("git", ["-C", cwd, "rev-parse", "--show-toplevel"]);
+  const root = r.stdout.trim();
+  return r.code === 0 && root ? root : cwd;
+}
+
 async function hasCommits(exec: Exec, cwd: string): Promise<boolean> {
   const r = await exec("git", ["-C", cwd, "rev-parse", "--verify", "HEAD"]);
   return r.code === 0;

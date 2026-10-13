@@ -21,6 +21,7 @@ import {
   readFileContent,
   readFileImage,
   resolvePrSwitchTarget,
+  resolveRepoRoot,
   stageFile,
 } from "./src/sources.ts";
 import type {
@@ -570,10 +571,11 @@ export default function (pi: ExtensionAPI) {
       }
 
       let source: ReviewSource;
+      const repoRoot = target.kind === "local" ? await resolveRepoRoot(exec, ctx.cwd) : ctx.cwd;
       try {
         ctx.ui.setStatus("annotate-review", "Fetching diff…");
         if (target.kind === "local") {
-          source = await gatherLocalDiff(exec, ctx.cwd, { diffType, base });
+          source = await gatherLocalDiff(exec, repoRoot, { diffType, base });
         } else if (target.kind === "github") {
           source = await gatherGitHubDiff(exec, target);
         } else {
@@ -651,25 +653,25 @@ export default function (pi: ExtensionAPI) {
         rediff:
           target.kind === "local"
             ? async (opts) => {
-                const next = await gatherLocalDiff(exec, ctx.cwd, opts);
+                const next = await gatherLocalDiff(exec, repoRoot, opts);
                 return { source: next, parsed: parseUnifiedDiff(next.diffText) };
               }
             : undefined,
         gitInfo:
           target.kind === "local"
-            ? () => listGitCommitsAndBranches(exec, ctx.cwd)
+            ? () => listGitCommitsAndBranches(exec, repoRoot)
             : undefined,
         fileContent:
           target.kind === "local"
-            ? (opts, p, side) => readFileContent(exec, ctx.cwd, opts, p, side)
+            ? (opts, p, side) => readFileContent(exec, repoRoot, opts, p, side)
             : undefined,
         fileImage:
           target.kind === "local"
-            ? (opts, p, side) => readFileImage(ctx.cwd, opts, p, side)
+            ? (opts, p, side) => readFileImage(repoRoot, opts, p, side)
             : undefined,
         stage:
           target.kind === "local"
-            ? (p, staged) => stageFile(exec, ctx.cwd, p, staged)
+            ? (p, staged) => stageFile(exec, repoRoot, p, staged)
             : undefined,
         prList:
           target.kind === "github"
@@ -690,11 +692,11 @@ export default function (pi: ExtensionAPI) {
         const outcome = await runNvimReview(ctx, source, parsed, {
           nvimCmd,
           mode: target.kind === "local" ? "edit" : "unified",
-          cwd: ctx.cwd,
+          cwd: repoRoot,
           oldContent:
             target.kind === "local"
               ? async (p) => {
-                  const r = await readFileContent(exec, ctx.cwd, { diffType, base }, p, "old");
+                  const r = await readFileContent(exec, repoRoot, { diffType, base }, p, "old");
                   return r.content;
                 }
               : undefined,

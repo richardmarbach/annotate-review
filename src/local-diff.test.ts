@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFile } from "node:child_process";
@@ -12,6 +12,7 @@ import {
   mimeForImagePath,
   readFileContent,
   readFileImage,
+  resolveRepoRoot,
   type Exec,
 } from "./sources.ts";
 import { parseUnifiedDiff } from "./diff.ts";
@@ -44,6 +45,49 @@ async function makeRepo(): Promise<string> {
 function paths(diffText: string): string[] {
   return parseUnifiedDiff(diffText).files.map((f) => f.path).sort();
 }
+
+test("a subdirectory cwd resolves to the repo root so diff paths open and read", async () => {
+  const dir = await makeRepo();
+  try {
+    mkdirSync(join(dir, "core", "lib"), { recursive: true });
+    mkdirSync(join(dir, "web"));
+    const old = Array.from({ length: 10 }, (_, i) => `line ${i + 1}`).join("\n") + "\n";
+    writeFileSync(join(dir, "core", "lib", "foo.ex"), old);
+    await git(dir, "add", "-A");
+    await git(dir, "commit", "-qm", "init");
+    writeFileSync(join(dir, "core", "lib", "foo.ex"), old.replace("line 5\n", "line 5 changed\n"));
+    writeFileSync(join(dir, "web", "new.ts"), "x\n");
+
+    const sub = join(dir, "core");
+    const root = await resolveRepoRoot(exec, sub);
+    assert.equal(realpathSync(root), realpathSync(dir));
+
+    const source = await gatherLocalDiff(exec, root);
+    // Git reports root-relative paths, and untracked files outside the
+    // subdirectory use the same root-relative form.
+    assert.deepEqual(paths(source.diffText), ["core/lib/foo.ex", "web/new.ts"]);
+
+    const newSide = await readFileContent(exec, root, {}, "core/lib/foo.ex", "new");
+    const oldSide = await readFileContent(exec, root, {}, "core/lib/foo.ex", "old");
+    assert.match(newSide.content ?? "", /line 5 changed/);
+    assert.equal(oldSide.content, old);
+
+    // From the subdirectory the same path doubles up (core/core/lib/foo.ex).
+    const fromSub = await readFileContent(exec, sub, {}, "core/lib/foo.ex", "new");
+    assert.equal(fromSub.content, null);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("resolveRepoRoot falls back to cwd outside a repo", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ar-norepo-"));
+  try {
+    assert.equal(await resolveRepoRoot(exec, dir), dir);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test("uncommitted includes tracked changes and untracked files", async () => {
   const dir = await makeRepo();
