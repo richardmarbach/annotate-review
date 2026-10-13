@@ -562,14 +562,6 @@ end
 
 local attach_review_keymaps -- forward declaration
 
-local function win_diffoff(w)
-  if valid_win(w) then
-    api.nvim_win_call(w, function()
-      vim.cmd("diffoff")
-    end)
-  end
-end
-
 local function win_diffthis(w)
   if valid_win(w) then
     api.nvim_win_call(w, function()
@@ -605,6 +597,15 @@ local function sync_diff(self, i)
     old_buf, new_buf, do_diff = ensure_old_buf(self, file), file.new_bufnr, true
   end
 
+  -- Buffers hidden from a 'diff' window stay in the tab page's diff list (see
+  -- :h diffoff!). Quickfix jumps swap the buffer before we get here, so plain
+  -- :diffoff leaks them: 3-way highlights, then E96 at 8 buffers.
+  if valid_win(self.edit_win) then
+    api.nvim_win_call(self.edit_win, function()
+      vim.cmd("diffoff!")
+    end)
+  end
+
   if valid_win(self.old_win) and api.nvim_win_get_buf(self.old_win) ~= old_buf then
     api.nvim_win_set_buf(self.old_win, old_buf)
   end
@@ -612,8 +613,6 @@ local function sync_diff(self, i)
     api.nvim_win_set_buf(self.edit_win, new_buf)
   end
 
-  win_diffoff(self.old_win)
-  win_diffoff(self.edit_win)
   if do_diff then
     win_diffthis(self.old_win)
     win_diffthis(self.edit_win)

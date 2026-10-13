@@ -368,6 +368,53 @@ test("edit mode survives a null oldContent in the spec", { skip: !hasNvim() }, a
   }
 });
 
+test("edit mode keeps a clean two-way diff across many files (no hidden-buffer leak / E96)", { skip: !hasNvim() }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "nvim-review-"));
+  try {
+    const n = 12;
+    const oldText = Array.from({ length: 20 }, (_, k) => `const v${k} = ${k};`).join("\n") + "\n";
+    const newText = oldText.replace("const v10 = 10;", "const v10 = 99;");
+    let diffText = "";
+    for (let i = 0; i < n; i++) {
+      const name = `f${String(i).padStart(2, "0")}.ts`;
+      writeFileSync(join(dir, name), newText);
+      diffText +=
+        `diff --git a/${name} b/${name}\n--- a/${name}\n+++ b/${name}\n` +
+        `@@ -10,3 +10,3 @@\n const v9 = 9;\n-const v10 = 10;\n+const v10 = 99;\n const v11 = 11;\n`;
+    }
+    const specPath = writeSpecFile(dir, await editSpec(dir, diffText, oldText));
+    const resultPath = join(dir, "result.json");
+
+    // Diff highlight of the changed line (11) in both panes after each step. A
+    // leaked hidden buffer turns DiffChange into DiffAdd; 8 of them raise E96.
+    const probe = (outPath: string, step: string) =>
+      `lua local R, out = AnnotateReview, {} ` +
+      `for i = 1, ${n} do ` +
+      `  local ok, err = pcall(function() ${step} end) ` +
+      `  local function hl(w) local h = vim.api.nvim_win_call(w, function() return vim.fn.diff_hlID(11, 1) end) return h ~= 0 and vim.fn.synIDattr(h, 'name') or '-' end ` +
+      `  out[#out + 1] = (ok and '' or tostring(err)) .. '|' .. tostring(vim.wo[R.old_win].diff) .. '|' .. tostring(vim.wo[R.edit_win].diff) .. '|' .. hl(R.old_win) .. '|' .. hl(R.edit_win) ` +
+      `end ` +
+      `vim.fn.writefile(out, '${outPath}') vim.cmd('qa!')`;
+
+    const paths = {
+      open_file: `R.test_open_file(string.format('f%02d.ts', i - 1))`,
+      quickfix: `vim.cmd(i == 1 and 'cfirst' or 'cnext')`,
+    };
+    for (const [label, step] of Object.entries(paths)) {
+      const outPath = join(dir, `${label}.txt`);
+      const r = runNvim(specPath, probe(outPath, step), resultPath, dir);
+      assert.equal(r.status, 0, `nvim exited non-zero: ${r.stderr}`);
+      const rows = readFileSync(outPath, "utf8").trim().split("\n");
+      assert.equal(rows.length, n);
+      rows.forEach((row, i) => {
+        assert.equal(row, "|true|true|DiffChange|DiffChange", `${label} step ${i + 1}: ${row}`);
+      });
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("edit mode handles added, deleted, and binary files without crashing", { skip: !hasNvim() }, async () => {
   const dir = mkdtempSync(join(tmpdir(), "nvim-review-"));
   try {
