@@ -345,9 +345,9 @@ local function build_files(self, spec)
         entry.new_bufnr = make_placeholder(path, nil)
         ensure_old_buf(self, entry) -- quickfix hunk entries anchor at the old buffer
       else
-        local buf = vim.fn.bufadd(abs_path(self, entry.newPath or path))
-        pcall(vim.fn.bufload, buf)
-        entry.new_bufnr = buf
+        -- Loaded lazily in sync_diff: loading runs the user's FileType/LSP
+        -- setup, which can cost hundreds of ms per file (e.g. rust_analyzer).
+        entry.new_bufnr = vim.fn.bufadd(abs_path(self, entry.newPath or path))
       end
       entry.qf_bufnr = entry.new_bufnr
       self.buf_file[entry.new_bufnr] = i
@@ -595,6 +595,9 @@ local function sync_diff(self, i)
     old_buf, new_buf, do_diff = ensure_old_buf(self, file), file.new_bufnr, true
   else
     old_buf, new_buf, do_diff = ensure_old_buf(self, file), file.new_bufnr, true
+  end
+  if valid_buf(new_buf) and not api.nvim_buf_is_loaded(new_buf) then
+    pcall(vim.fn.bufload, new_buf)
   end
 
   -- Buffers hidden from a 'diff' window stay in the tab page's diff list (see

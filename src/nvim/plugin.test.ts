@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -410,6 +410,36 @@ test("edit mode keeps a clean two-way diff across many files (no hidden-buffer l
         assert.equal(row, "|true|true|DiffChange|DiffChange", `${label} step ${i + 1}: ${row}`);
       });
     }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("edit mode loads file buffers lazily, only when a file is shown", { skip: !hasNvim() }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "nvim-review-"));
+  try {
+    mkdirSync(join(dir, "src"));
+    writeFileSync(join(dir, "src", "one.ts"), "const a = 1;\nconst b = 2;\nconst c = 3;\n");
+    writeFileSync(join(dir, "src", "two.ts"), "const x = 2;\nconst y = 3;\n");
+    writeFileSync(join(dir, "README.md"), "# Title\nmore\n");
+    const specPath = writeSpecFile(dir, await editSpec(dir, MULTI_DIFF, "const a = 1;\nconst c = 3;\n"));
+    const outPath = join(dir, "loaded.json");
+    const resultPath = join(dir, "result.json");
+
+    const drive =
+      "lua local R = AnnotateReview " +
+      "local function loaded() local t = {} for _, f in ipairs(R.files) do t[f.path] = vim.api.nvim_buf_is_loaded(f.new_bufnr) end return t end " +
+      "local before = loaded() " +
+      "R.test_open_file('src/two.ts') " +
+      `vim.fn.writefile({ vim.json.encode({ before = before, after = loaded() }) }, '${outPath}') vim.cmd('qa!')`;
+    const r = runNvim(specPath, drive, resultPath, dir);
+    assert.equal(r.status, 0, `nvim exited non-zero: ${r.stderr}`);
+
+    const { before, after } = JSON.parse(readFileSync(outPath, "utf8")) as Record<string, Record<string, boolean>>;
+    // Only the file shown at startup is loaded; the rest wait until opened.
+    assert.equal(Object.values(before).filter(Boolean).length, 1, JSON.stringify(before));
+    assert.equal(after["src/two.ts"], true);
+    assert.equal(Object.values(after).filter(Boolean).length, 2, JSON.stringify(after));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
