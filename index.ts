@@ -380,7 +380,7 @@ export default function (pi: ExtensionAPI) {
       return;
     }
 
-    pi.sendUserMessage(message);
+    pi.sendUserMessage(message, { deliverAs: "followUp" });
     const n = result.comments.length;
     ctx.ui.notify(
       `Sent HTML annotations (${n} element comment${n === 1 ? "" : "s"}) to the agent.`,
@@ -456,7 +456,7 @@ export default function (pi: ExtensionAPI) {
       return;
     }
 
-    pi.sendUserMessage(message);
+    pi.sendUserMessage(message, { deliverAs: "followUp" });
     const fileCount = result.files.filter((f) => f.result.comments.length || f.result.summary.trim()).length;
     ctx.ui.notify(
       `Sent folder annotations for ${fileCount} file${fileCount === 1 ? "" : "s"} to the agent.`,
@@ -515,7 +515,7 @@ export default function (pi: ExtensionAPI) {
       return;
     }
 
-    pi.sendUserMessage(message);
+    pi.sendUserMessage(message, { deliverAs: "followUp" });
     const n = result.comments.length;
     ctx.ui.notify(
       `Sent markdown annotations (${n} element comment${n === 1 ? "" : "s"}) to the agent.`,
@@ -730,7 +730,7 @@ export default function (pi: ExtensionAPI) {
         return;
       }
 
-      pi.sendUserMessage(message);
+      pi.sendUserMessage(message, { deliverAs: "followUp" });
       const n = result.comments.length;
       if (result.approved) {
         ctx.ui.notify(
