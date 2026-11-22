@@ -12,7 +12,9 @@ import {
   mimeForImagePath,
   readFileContent,
   readFileImage,
+  MAX_UNTRACKED_FILES,
   resolveRepoRoot,
+  selectUntracked,
   type Exec,
 } from "./sources.ts";
 import { parseUnifiedDiff } from "./diff.ts";
@@ -109,6 +111,36 @@ test("uncommitted includes tracked changes and untracked files", async () => {
       defaultBranch: "main",
       hideWhitespace: false,
     });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("selectUntracked keeps shallow paths when over the cap", () => {
+  const files = ["a/target/x/y/1.o", "a/src/main.rs", "a/target/x/y/2.o", "README.md"];
+  assert.deepEqual(selectUntracked(files, 2), { included: ["a/src/main.rs", "README.md"], omitted: 2 });
+  assert.deepEqual(selectUntracked(files, 10), { included: files, omitted: 0 });
+});
+
+test("a huge untracked build dir is capped instead of stalling the diff", async () => {
+  const dir = await makeRepo();
+  try {
+    writeFileSync(join(dir, "a.txt"), "one\n");
+    await git(dir, "add", "a.txt");
+    await git(dir, "commit", "-qm", "init");
+
+    mkdirSync(join(dir, "core", "src"), { recursive: true });
+    writeFileSync(join(dir, "core", "src", "main.rs"), "fn main() {}\n");
+    const deep = join(dir, "core", "target", "debug", "build");
+    mkdirSync(deep, { recursive: true });
+    const extra = MAX_UNTRACKED_FILES + 25;
+    for (let i = 0; i < extra; i++) writeFileSync(join(deep, `f${i}.o`), `${i}\n`);
+
+    const src = await gatherLocalDiff(exec, dir, { diffType: "uncommitted" });
+    const files = paths(src.diffText);
+    assert.equal(files.length, MAX_UNTRACKED_FILES);
+    assert.ok(files.includes("core/src/main.rs"));
+    assert.equal(src.git?.omittedUntracked, extra + 1 - MAX_UNTRACKED_FILES);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

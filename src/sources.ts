@@ -301,18 +301,60 @@ async function emptyTreeHash(exec: Exec, gitArgs: (a: string[]) => string[]): Pr
   return r.stdout.trim();
 }
 
+export const MAX_UNTRACKED_FILES = 200;
+const UNTRACKED_DIFF_CONCURRENCY = 8;
+
+function pathDepth(p: string): number {
+  return p.split("/").length;
+}
+
+/**
+ * Untracked files to diff, capped so an un-ignored build dir (e.g. `target/`,
+ * `node_modules/`) can't stall the review. Shallow paths win: build output nests
+ * deep, hand-written sources rarely do.
+ */
+export function selectUntracked(files: string[], max = MAX_UNTRACKED_FILES): { included: string[]; omitted: number } {
+  if (files.length <= max) return { included: files, omitted: 0 };
+  const kept = new Set(
+    files
+      .map((f, i) => ({ f, i, depth: pathDepth(f) }))
+      .sort((a, b) => a.depth - b.depth || a.i - b.i)
+      .slice(0, max)
+      .map((e) => e.f),
+  );
+  return { included: files.filter((f) => kept.has(f)), omitted: files.length - kept.size };
+}
+
+async function mapConcurrent<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const i = next++;
+      results[i] = await fn(items[i]);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return results;
+}
+
+/** Appends untracked-file diffs to `parts`; returns how many files were omitted by the cap. */
 async function collectUntracked(
   exec: Exec,
   gitArgs: (a: string[]) => string[],
   parts: string[],
-): Promise<void> {
+): Promise<number> {
   const untracked = await exec("git", gitArgs(["ls-files", "--others", "--exclude-standard"]));
   const files = untracked.stdout.split("\n").map((s) => s.trim()).filter(Boolean);
-  for (const f of files) {
-    // --no-index exits non-zero when files differ; that's expected.
-    const d = await exec("git", gitArgs(["diff", "--no-index", "--", "/dev/null", f]));
+  const { included, omitted } = selectUntracked(files);
+  // --no-index exits non-zero when files differ; that's expected.
+  const diffs = await mapConcurrent(included, UNTRACKED_DIFF_CONCURRENCY, (f) =>
+    exec("git", gitArgs(["diff", "--no-index", "--", "/dev/null", f])),
+  );
+  for (const d of diffs) {
     if (d.stdout.trim()) parts.push(d.stdout.replace(/\n$/, ""));
   }
+  return omitted;
 }
 
 /**
@@ -346,6 +388,7 @@ export async function gatherLocalDiff(
   const parts: string[] = [];
   let title: string;
   let resolvedBase: string | undefined;
+  let omittedUntracked = 0;
 
   if (diffType === "staged") {
     const cmp = committed ? "HEAD" : await emptyTreeHash(exec, gitArgs);
@@ -355,7 +398,7 @@ export async function gatherLocalDiff(
   } else if (diffType === "unstaged") {
     const unstaged = await exec("git", gitArgs(["diff", ...ws]));
     if (unstaged.stdout.trim()) parts.push(unstaged.stdout.replace(/\n$/, ""));
-    await collectUntracked(exec, gitArgs, parts);
+    omittedUntracked = await collectUntracked(exec, gitArgs, parts);
     title = `Unstaged changes on ${branchName}`;
   } else if (diffType === "last-commit") {
     if (!committed) {
@@ -397,7 +440,7 @@ export async function gatherLocalDiff(
         if (tracked.stdout.trim()) parts.push(tracked.stdout.replace(/\n$/, ""));
       }
     }
-    await collectUntracked(exec, gitArgs, parts);
+    omittedUntracked = await collectUntracked(exec, gitArgs, parts);
     title = `Uncommitted changes on ${branchName}`;
   }
 
@@ -405,7 +448,14 @@ export async function gatherLocalDiff(
     kind: "local",
     title,
     diffText: parts.join("\n"),
-    git: { diffType, base: resolvedBase, branchName, defaultBranch, hideWhitespace: !!options.hideWhitespace },
+    git: {
+      diffType,
+      base: resolvedBase,
+      branchName,
+      defaultBranch,
+      hideWhitespace: !!options.hideWhitespace,
+      ...(omittedUntracked > 0 ? { omittedUntracked } : {}),
+    },
   };
 }
 

@@ -591,6 +591,14 @@ export default function (pi: ExtensionAPI) {
       }
       ctx.ui.setStatus("annotate-review", undefined);
 
+      const omitted = source.git?.omittedUntracked ?? 0;
+      if (omitted > 0) {
+        ctx.ui.notify(
+          `Skipped ${omitted} untracked file${omitted === 1 ? "" : "s"} (too many to diff). Add build output to .gitignore to review the rest.`,
+          "warning",
+        );
+      }
+
       const parsed: ParsedDiff = parseUnifiedDiff(source.diffText);
       if (parsed.files.length === 0) {
         const what =

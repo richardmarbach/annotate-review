@@ -68,6 +68,8 @@ export interface LocalGitMeta {
   defaultBranch?: string;
   /** Whether whitespace-only changes were ignored when producing this diff. */
   hideWhitespace?: boolean;
+  /** Untracked files left out of the diff because there were too many. */
+  omittedUntracked?: number;
 }
 
 /**
