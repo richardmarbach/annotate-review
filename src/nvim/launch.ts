@@ -10,6 +10,18 @@ import {
 import type { TUI } from "@earendil-works/pi-tui";
 import type { ParsedDiff, ReviewResult, ReviewSource } from "../types.ts";
 import { resolveNvimEditor, type NvimCommand } from "./detect.ts";
+import {
+  ABORT_EXPR,
+  detectRex,
+  ensureReviewNvim,
+  focusBlock,
+  remoteExpr,
+  type RexTarget,
+  type Run,
+  runCommand,
+  startExpr,
+  waitForResult,
+} from "./rex.ts";
 import { buildReviewSpec, parseReviewResult, type ReviewMode } from "./spec.ts";
 
 const PLUGIN_PATH = join(dirname(fileURLToPath(import.meta.url)), "plugin.lua");
@@ -27,6 +39,8 @@ export interface NvimReviewOptions {
   cwd?: string;
   /** Fetch the full old-side text of a file (edit mode only). */
   oldContent?: (path: string) => Promise<string | null>;
+  /** Command runner for rex/nvim RPC; injectable for tests. */
+  run?: Run;
 }
 
 /**
@@ -81,6 +95,66 @@ function handoff(
 }
 
 /**
+ * Review in the Rex session's persistent nvim tab (opened on first use) instead
+ * of taking over pi's terminal. pi stays live behind a loader; esc aborts the
+ * review in nvim. Throws when the tab/RPC can't be set up so the caller can fall
+ * back to the in-place handoff.
+ */
+async function runInRex(
+  ctx: ExtensionCommandContext,
+  rex: RexTarget,
+  nvim: NvimCommand,
+  run: Run,
+  paths: { spec: string; result: string },
+  cwd: string,
+): Promise<NvimReviewOutcome> {
+  const target = await ensureReviewNvim(run, rex, nvim, cwd);
+  const started = await remoteExpr(
+    run,
+    nvim,
+    target.socket,
+    startExpr(PLUGIN_PATH, paths.spec, paths.result),
+  );
+  if (!started.ok || started.output !== "1") {
+    throw new Error(`Could not start the review in Neovim: ${started.output || "no response"}`);
+  }
+  if (!target.created) await focusBlock(run, rex.session, target.block);
+
+  const waiter = new AbortController();
+  const onAbort = () => waiter.abort();
+  ctx.signal?.addEventListener("abort", onAbort, { once: true });
+  try {
+    const raw = await ctx.ui.custom<string | null>((tui, theme, _kb, done) => {
+      const loader = new BorderedLoader(
+        tui,
+        theme,
+        "Reviewing in Neovim (Rex tab \u201cReview\u201d) \u2014 submit there, or press esc to cancel",
+      );
+      let settled = false;
+      const finish = (r: string | null) => {
+        if (settled) return;
+        settled = true;
+        done(r);
+      };
+      loader.onAbort = () => {
+        waiter.abort();
+        finish(null);
+      };
+      void waitForResult(paths.result, target.socket, waiter.signal).then(finish);
+      return loader;
+    });
+    if (raw === null && waiter.signal.aborted) {
+      await remoteExpr(run, nvim, target.socket, ABORT_EXPR);
+    }
+    return { ok: true, result: raw?.trim() ? parseReviewResult(raw) : null };
+  } finally {
+    waiter.abort();
+    ctx.signal?.removeEventListener("abort", onAbort);
+    await focusBlock(run, rex.session, rex.block);
+  }
+}
+
+/**
  * Run a diff review inside Neovim. Writes a spec + the plugin to a per-review
  * temp dir, hands the terminal to nvim, then reads back `result.json`. Any
  * failure to launch is reported via `ok: false` so the caller can fall back to
@@ -113,6 +187,25 @@ export async function runNvimReview(
       oldContent: opts.oldContent,
     });
     await writeFile(specPath, JSON.stringify(spec), "utf8");
+
+    const rex = detectRex(process.env);
+    if (rex) {
+      try {
+        return await runInRex(
+          ctx,
+          rex,
+          nvim,
+          opts.run ?? runCommand,
+          { spec: specPath, result: resultPath },
+          opts.cwd ?? ctx.cwd,
+        );
+      } catch (err) {
+        ctx.ui.notify(
+          `${err instanceof Error ? err.message : String(err)} Opening Neovim here instead.`,
+          "warning",
+        );
+      }
+    }
 
     // Edit mode edits real files, so the user deserves swap/undo protection;
     // unified mode is read-only scratch, so keep `-n`/`noswapfile`.

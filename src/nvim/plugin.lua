@@ -20,6 +20,12 @@
 -- `$ANNOTATE_REVIEW_RESULT` before quitting; quitting without submitting leaves
 -- the result file absent, which pi reads as a cancel.
 --
+-- Persistent mode (`M.start(spec, result, { persistent = true })`, driven over
+-- `--server` RPC into a long-lived nvim such as a Rex tab): the review opens in
+-- its own tabpage and, instead of quitting, tears itself down (keymaps,
+-- extmarks, scratch buffers, autocmds, options) on submit/cancel. A cancel
+-- writes an empty result file so pi can tell "done" from "still reviewing".
+--
 -- Line anchoring: in unified mode it mirrors src/anchor.ts (a selection's side is
 -- "new" when any selected line exists on the new side, else "old"; line/endLine
 -- are the min/max numbers on that side). In edit mode the buffer *is* the file,
@@ -54,7 +60,15 @@ local M = {
   syncing = false, -- guards the BufWinEnter sync autocmd against our own set_buf
   prefix = "<leader>r",
   _force_confirm = nil, -- test seam: forces the dirty-buffer confirm choice
+  active = false,
+  persistent = false,
+  tab = nil, -- review tabpage (persistent mode)
+  mapped = {}, -- bufnr -> { {mode, lhs}, ... } review keymaps to remove on teardown
+  preexisting = {}, -- bufnr -> true for real-file buffers that existed before the review
+  saved_opts = nil,
 }
+
+local AUGROUP = "AnnotateReview"
 
 -- vim.json decodes JSON null to the vim.NIL sentinel (a userdata), which is
 -- truthy in Lua and so slips through every `x or default` guard downstream (the
@@ -341,13 +355,20 @@ local function build_files(self, spec)
       entry.dels = dels
       if binary then
         entry.new_bufnr = make_placeholder(path, "Binary file (no line-level review)")
+        entry.scratch_new = true
       elseif status == "deleted" then
         entry.new_bufnr = make_placeholder(path, nil)
+        entry.scratch_new = true
         ensure_old_buf(self, entry) -- quickfix hunk entries anchor at the old buffer
       else
         -- Loaded lazily in sync_diff: loading runs the user's FileType/LSP
         -- setup, which can cost hundreds of ms per file (e.g. rust_analyzer).
-        entry.new_bufnr = vim.fn.bufadd(abs_path(self, entry.newPath or path))
+        local abs = abs_path(self, entry.newPath or path)
+        local existing = vim.fn.bufnr(abs)
+        entry.new_bufnr = vim.fn.bufadd(abs)
+        if existing ~= -1 then
+          self.preexisting[entry.new_bufnr] = true
+        end
       end
       entry.qf_bufnr = entry.new_bufnr
       self.buf_file[entry.new_bufnr] = i
@@ -398,6 +419,7 @@ local function build_files(self, spec)
         adds = 0,
         dels = 0,
         new_bufnr = make_placeholder("(no changes)", "No changes to review."),
+        scratch_new = true,
         qf_hunks = {},
       }
       files[1].qf_bufnr = files[1].new_bufnr
@@ -1087,6 +1109,106 @@ local function ask_dirty(self, verb)
   return "cancel"
 end
 
+-- Write via rename so a poller never observes a half-written result.
+local function write_file_atomic(path, lines)
+  if not path or path == "" then
+    return false
+  end
+  local tmp = path .. ".tmp"
+  if not pcall(vim.fn.writefile, lines, tmp) then
+    return false
+  end
+  return vim.fn.rename(tmp, path) == 0
+end
+
+local function write_cancel(self)
+  if self.persistent then
+    write_file_atomic(self.result_path, {})
+  end
+end
+
+local function valid_tab(t)
+  return t and api.nvim_tabpage_is_valid(t)
+end
+
+local function wipe_buf(buf)
+  if valid_buf(buf) then
+    pcall(api.nvim_buf_delete, buf, { force = true })
+  end
+end
+
+local function teardown(self)
+  if not self.active then
+    return
+  end
+  self.active = false
+  close_editor(self)
+  if valid_win(self.help_win) then
+    pcall(api.nvim_win_close, self.help_win, true)
+  end
+  self.help_win = nil
+  pcall(api.nvim_del_augroup_by_name, AUGROUP)
+
+  for buf, maps in pairs(self.mapped) do
+    if valid_buf(buf) then
+      for _, m in ipairs(maps) do
+        pcall(vim.keymap.del, m[1], m[2], { buffer = buf })
+      end
+    end
+  end
+  self.mapped = {}
+
+  if valid_tab(self.tab) then
+    api.nvim_set_current_tabpage(self.tab)
+    pcall(vim.cmd, "diffoff!")
+    pcall(vim.cmd, "cclose")
+    if #api.nvim_list_tabpages() > 1 then
+      pcall(vim.cmd, "tabclose")
+    else
+      pcall(vim.cmd, "silent! only")
+      pcall(vim.cmd, "enew")
+    end
+  end
+  self.tab = nil
+
+  for _, file in ipairs(self.files or {}) do
+    wipe_buf(file.bufnr)
+    wipe_buf(file.old_bufnr)
+    local nb = file.new_bufnr
+    if file.scratch_new then
+      wipe_buf(nb)
+    elseif valid_buf(nb) then
+      pcall(api.nvim_buf_clear_namespace, nb, self.ns, 0, -1)
+      if not self.preexisting[nb] then
+        if api.nvim_get_option_value("modified", { buf = nb }) then
+          api.nvim_set_option_value("buflisted", true, { buf = nb })
+        elseif #vim.fn.win_findbuf(nb) == 0 then
+          pcall(api.nvim_buf_delete, nb, {})
+        end
+      end
+    end
+  end
+  wipe_buf(self.empty_buf)
+  self.empty_buf = nil
+
+  if self.saved_opts then
+    vim.o.diffopt = self.saved_opts.diffopt
+    vim.o.switchbuf = self.saved_opts.switchbuf
+    self.saved_opts = nil
+  end
+end
+
+-- Leave the review: quit nvim for a dedicated instance, tear down in place for
+-- a persistent one.
+local function end_review(self)
+  if self.persistent then
+    teardown(self)
+    notify("review closed")
+  else
+    vim.cmd("qa!")
+  end
+end
+
 local function write_result(self, approved)
   local paths = {}
   for p in pairs(self.viewed) do
@@ -1111,7 +1233,7 @@ local function write_result(self, approved)
       suggestion = c.suggestion,
     }
   end
-  return pcall(vim.fn.writefile, { vim.json.encode(result) }, self.result_path)
+  return write_file_atomic(self.result_path, { vim.json.encode(result) })
 end
 
 local function submit(self, approved)
@@ -1129,7 +1251,7 @@ local function submit(self, approved)
     notify("failed to write result; press " .. self.prefix .. "q to cancel")
     return
   end
-  vim.cmd("qa!")
+  end_review(self)
 end
 
 local function cancel(self)
@@ -1142,7 +1264,8 @@ local function cancel(self)
       write_bufs(modified_review_bufs(self))
     end
   end
-  vim.cmd("qa!")
+  write_cancel(self)
+  end_review(self)
 end
 
 -- ---------------------------------------------------------------------------
@@ -1266,14 +1389,17 @@ attach_review_keymaps = function(self, buf)
   if not valid_buf(buf) then
     return
   end
-  if not self._mapped then
-    self._mapped = {}
+  local maps = self.mapped[buf]
+  if not maps then
+    maps = {}
+    self.mapped[buf] = maps
   end
   local p = self.prefix
   local function map(mode, lhs, fn)
     vim.keymap.set(mode, lhs, function()
       fn(self)
     end, { buffer = buf, nowait = true, silent = true })
+    maps[#maps + 1] = { mode, lhs }
   end
   map("n", p .. "c", comment_normal)
   map("x", p .. "c", comment_visual)
@@ -1304,13 +1430,56 @@ end
 -- Startup.
 -- ---------------------------------------------------------------------------
 
-function M.start(spec_path, result_path)
+function M.start(spec_path, result_path, opts)
+  opts = opts or {}
   local self = M
+  if self.active then
+    write_cancel(self)
+    teardown(self)
+  end
   self.result_path = result_path
+  self.persistent = opts.persistent == true
   local spec = read_json(spec_path)
   if not spec then
     notify("could not read review spec")
+    write_cancel(self)
     return
+  end
+  self.active = true
+  self.editor, self.editor_win, self.editor_buf = nil, nil, nil
+  self.help_win, self.old_win, self.edit_win, self.empty_buf = nil, nil, nil, nil
+  self.syncing = false
+  self.mapped = {}
+  self.preexisting = {}
+  self.saved_opts = { diffopt = vim.o.diffopt, switchbuf = vim.o.switchbuf }
+  local group = api.nvim_create_augroup(AUGROUP, { clear = true })
+
+  if self.persistent then
+    vim.cmd("tabnew")
+    self.tab = api.nvim_get_current_tabpage()
+    api.nvim_set_option_value("bufhidden", "wipe", { buf = api.nvim_get_current_buf() })
+    -- Closing the review tab (or nvim) by hand is a cancel.
+    api.nvim_create_autocmd("TabClosed", {
+      group = group,
+      callback = function()
+        vim.schedule(function()
+          if self.active and not valid_tab(self.tab) then
+            write_cancel(self)
+            teardown(self)
+          end
+        end)
+      end,
+    })
+    api.nvim_create_autocmd("VimLeavePre", {
+      group = group,
+      callback = function()
+        if self.active then
+          write_cancel(self)
+        end
+      end,
+    })
+  else
+    self.tab = nil
   end
   self.spec = spec
   self.title = (spec.source and spec.source.title) or "review"
@@ -1336,6 +1505,7 @@ function M.start(spec_path, result_path)
   pcall(setup_diff_highlights)
   -- Re-derive the softened groups if the user switches colorscheme mid-review.
   api.nvim_create_autocmd("ColorScheme", {
+    group = group,
     callback = function()
       pcall(setup_diff_highlights)
     end,
@@ -1369,8 +1539,12 @@ function M.start(spec_path, result_path)
   -- (quickfix jumps, :cnext, :bnext, …). Guarded by `syncing` against our own
   -- window swaps.
   api.nvim_create_autocmd("BufWinEnter", {
+    group = group,
     callback = function(args)
       if self.syncing then
+        return
+      end
+      if self.tab and api.nvim_get_current_tabpage() ~= self.tab then
         return
       end
       local i = self.buf_file[args.buf]
@@ -1577,8 +1751,20 @@ function M.submit(approved)
   submit(M, approved)
 end
 
+function M.cancel()
+  cancel(M)
+end
+
+-- Stop the review without prompting (pi gave up on it, e.g. esc).
+function M.abort()
+  write_cancel(M)
+  teardown(M)
+end
+
 _G.AnnotateReview = M
 
-M.start(vim.env.ANNOTATE_REVIEW_SPEC, vim.env.ANNOTATE_REVIEW_RESULT)
+if vim.env.ANNOTATE_REVIEW_SPEC and vim.env.ANNOTATE_REVIEW_SPEC ~= "" then
+  M.start(vim.env.ANNOTATE_REVIEW_SPEC, vim.env.ANNOTATE_REVIEW_RESULT)
+end
 
 return M

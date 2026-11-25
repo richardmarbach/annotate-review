@@ -280,6 +280,23 @@ written to a temp `spec.json`, nvim renders it, and on submit the plugin writes
 `result.json` and quits. Quitting without submitting is a cancel. If nvim can't
 be launched, the review falls back to the built-in TUI with a notice.
 
+### Inside Rex: a persistent review tab
+
+When pi runs inside [Rex](https://rex.superlogical.com) (`$REX_SESSION` is
+set), the review opens in a **persistent nvim in a Rex tab** named `Review`
+instead of taking over pi's terminal. The first review opens the tab with
+`nvim --listen <socket>` (one per Rex session); later reviews reuse it and
+focus the tab. Each review gets its own nvim tabpage; on submit/cancel the
+plugin tears it down (keymaps, comment marks, scratch buffers) and nvim keeps
+running, so your other buffers survive. Focus returns to pi afterwards.
+
+- pi stays live behind a loader; **esc** cancels the review in nvim too.
+- Closing the review's tabpage (or quitting nvim) is a cancel.
+- Starting a new review while one is open cancels the old one.
+- Edits you chose not to write stay as modified buffers in the nvim.
+- `ANNOTATE_REVIEW_REX=0` opts out and keeps the in-place handoff. If the tab
+  can't be set up, pi falls back to the in-place handoff with a warning.
+
 ### Two review modes
 
 The surface renders in one of two modes, chosen by the source:
@@ -431,7 +448,8 @@ properties, etc.).
 | `src/web/browser.ts` | Cross-platform "open URL in browser" helper |
 | `src/nvim/detect.ts` | Resolves whether Neovim is the editor of choice (`$VISUAL`/`$EDITOR`/`$ANNOTATE_REVIEW_NVIM`) |
 | `src/nvim/spec.ts` | Builds the `spec.json` for the plugin (mode, cwd, per-file old content) and normalizes its `result.json` into a `ReviewResult` |
-| `src/nvim/launch.ts` | Hands pi's terminal to Neovim in place (`ui.stop()`/`ui.start()`), then reads back the review |
+| `src/nvim/launch.ts` | Hands pi's terminal to Neovim in place (`ui.stop()`/`ui.start()`), or drives the Rex tab, then reads back the review |
+| `src/nvim/rex.ts` | Rex integration: opens/reuses the persistent `nvim --listen` tab, starts reviews over `--server` RPC, waits for the result |
 | `src/nvim/plugin.lua` | The Neovim client plugin: native editable diff (local) or read-only unified diff (PR/MR) over a quickfix list, collects inline comments (written in a floating scratch buffer), summary, and viewed files, writes the result |
 | `src/html/*.ts` | HTML artifact annotation: source fetch, render, server, page, feedback |
 | `src/markdown/source.ts` | Classifies a markdown target, reads files / fetches URLs (inside-`cwd`, SSRF-guarded) |
