@@ -16,6 +16,7 @@ import {
   ensureReviewNvim,
   focusBlock,
   remoteExpr,
+  resolveSession,
   type RexTarget,
   type Run,
   runCommand,
@@ -102,12 +103,13 @@ function handoff(
  */
 async function runInRex(
   ctx: ExtensionCommandContext,
-  rex: RexTarget,
+  detected: RexTarget,
   nvim: NvimCommand,
   run: Run,
   paths: { spec: string; result: string },
   cwd: string,
 ): Promise<NvimReviewOutcome> {
+  const rex = await resolveSession(run, detected);
   const target = await ensureReviewNvim(run, rex, nvim, cwd);
   const started = await remoteExpr(
     run,

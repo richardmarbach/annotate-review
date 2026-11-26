@@ -282,8 +282,8 @@ be launched, the review falls back to the built-in TUI with a notice.
 
 ### Inside Rex: a persistent review tab
 
-When pi runs inside [Rex](https://rex.superlogical.com) (`$REX_SESSION` is
-set), the review opens in a **persistent nvim in a Rex tab** named `Review`
+When pi runs inside [Rex](https://rex.superlogical.com) (`$REX_SESSION` or
+`$REX_BLOCK` is set; a block is mapped to its session), the review opens in a **persistent nvim in a Rex tab** named `Review`
 instead of taking over pi's terminal. The first review opens the tab with
 `nvim --listen <socket>` (one per Rex session); later reviews reuse it and
 focus the tab. Each review gets its own nvim tabpage; on submit/cancel the

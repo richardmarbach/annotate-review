@@ -10,6 +10,8 @@ import {
   ABORT_EXPR,
   detectRex,
   remoteExpr,
+  resolveSession,
+  type Run,
   runCommand,
   socketAlive,
   socketPathFor,
@@ -33,14 +35,54 @@ const DIFF = `diff --git a/foo.ts b/foo.ts
  const d = 5;
 `;
 
-test("detectRex requires REX_SESSION and honors the opt-out", () => {
+test("detectRex needs REX_SESSION or REX_BLOCK and honors the opt-out", () => {
   assert.equal(detectRex({}), null);
+  assert.deepEqual(detectRex({ REX_BLOCK: "block:y" }), {
+    session: "block:y",
+    block: "block:y",
+    unresolved: true,
+  });
+  assert.equal(detectRex({ REX_BLOCK: "block:y", ANNOTATE_REVIEW_REX: "false" }), null);
   assert.deepEqual(detectRex({ REX_SESSION: "session:x", REX_BLOCK: "block:y" }), {
     session: "session:x",
     block: "block:y",
   });
   assert.equal(detectRex({ REX_SESSION: "session:x", ANNOTATE_REVIEW_REX: "0" }), null);
   assert.equal(detectRex({ REX_SESSION: "session:x", ANNOTATE_REVIEW_REX: "off" }), null);
+});
+
+const rexReplying = (code: number, stdout: string) => {
+  const calls: string[][] = [];
+  const run: Run = async (cmd, args) => {
+    calls.push([cmd, ...args]);
+    return { code, stdout, stderr: code ? "boom" : "" };
+  };
+  return { run, calls };
+};
+
+test("resolveSession swaps a block ID for its session ID", async () => {
+  const { run, calls } = rexReplying(0, JSON.stringify({ session_id: "session:s", windows: [] }));
+  const target = await resolveSession(run, { session: "block:y", block: "block:y", unresolved: true });
+  assert.deepEqual(target, { session: "session:s", block: "block:y" });
+  assert.deepEqual(calls, [["rex", "window", "list", "-s", "block:y", "--json"]]);
+});
+
+test("resolveSession leaves known sessions alone and keeps the block ID when rex fails", async () => {
+  const known = { session: "session:x", block: "block:y" };
+  const quiet = rexReplying(0, "{}");
+  assert.equal(await resolveSession(quiet.run, known), known);
+  assert.equal(quiet.calls.length, 0);
+
+  const fromBlock = { session: "block:y", block: "block:y", unresolved: true };
+  assert.equal(await resolveSession(rexReplying(1, "").run, fromBlock), fromBlock);
+  assert.equal(await resolveSession(rexReplying(0, "not json").run, fromBlock), fromBlock);
+  assert.equal(await resolveSession(rexReplying(0, "{}").run, fromBlock), fromBlock);
+});
+
+test("resolveSession finds the live Rex session from REX_BLOCK", { skip: !process.env.REX_BLOCK && "not inside Rex" }, async () => {
+  const target = await resolveSession(runCommand, detectRex({ REX_BLOCK: process.env.REX_BLOCK })!);
+  assert.match(target.session, /^session:/);
+  assert.equal(target.unresolved, undefined);
 });
 
 test("socketPathFor is stable per session and short enough for a unix socket", () => {

@@ -27,22 +27,45 @@ export interface RexEnv {
 }
 
 export interface RexTarget {
+  /** A session ID, or a block ID standing in for its session until resolved. */
   session: string;
   /** The pane pi runs in, refocused when the review ends. */
   block?: string;
+  /** True when `session` is still the pane's block ID (only `$REX_BLOCK` was set). */
+  unresolved?: boolean;
 }
 
 /**
  * The Rex session to host the persistent review nvim in, or null when pi is not
- * running inside Rex (or `ANNOTATE_REVIEW_REX=0` opts out).
+ * running inside Rex (or `ANNOTATE_REVIEW_REX=0` opts out). Rex may set only
+ * `$REX_BLOCK`; its `-s` accepts a block ID too, so that still counts.
  */
 export function detectRex(env: RexEnv): RexTarget | null {
   const optOut = env.ANNOTATE_REVIEW_REX?.trim().toLowerCase();
   if (optOut === "0" || optOut === "false" || optOut === "off") return null;
   const session = env.REX_SESSION?.trim();
-  if (!session) return null;
-  const block = env.REX_BLOCK?.trim();
-  return { session, block: block || undefined };
+  const block = env.REX_BLOCK?.trim() || undefined;
+  if (session) return { session, block };
+  if (block) return { session: block, block, unresolved: true };
+  return null;
+}
+
+/**
+ * Swap a block ID for its session's ID so all panes in a session share one
+ * review nvim. Keeps the block ID if rex can't tell us.
+ */
+export async function resolveSession(run: Run, rex: RexTarget): Promise<RexTarget> {
+  if (!rex.unresolved) return rex;
+  const r = await run("rex", ["window", "list", "-s", rex.session, "--json"]);
+  let session: unknown;
+  try {
+    session = r.code === 0 ? JSON.parse(r.stdout)?.session_id : undefined;
+  } catch {
+    session = undefined;
+  }
+  return typeof session === "string" && session
+    ? { session, block: rex.block }
+    : rex;
 }
 
 /**
